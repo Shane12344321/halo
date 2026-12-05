@@ -95,6 +95,62 @@ def _restore_cpu_affinity():
     _apply_affinity(held)
 
 
+def _tokenizer_load_config(model_dir) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_name_or_path=str(model_dir),
+        trust_remote_code=False,
+        pad_token=None,
+        eos_token=None,
+        bos_token=None,
+        chat_template=None,
+    )
+
+
+def test_a_local_stock_fast_tokenizer_loads_directly_with_auto_parity(model_dir, monkeypatch):
+    """The direct local path is only useful if it is the tokenizer AutoTokenizer would resolve, config included."""
+    expected = prepare_dataset_tool.AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
+
+    def auto_is_resolution_fallback(*args, **kwargs):
+        raise AssertionError("AutoTokenizer resolution was used for a stock local fast tokenizer")
+
+    monkeypatch.setattr(prepare_dataset_tool.AutoTokenizer, "from_pretrained", auto_is_resolution_fallback)
+    actual = prepare_dataset_tool.load_tokenizer(_tokenizer_load_config(model_dir))
+
+    assert type(actual) is type(expected)
+    assert actual.backend_tokenizer.to_str() == expected.backend_tokenizer.to_str()
+    assert actual.init_kwargs == expected.init_kwargs
+    assert (actual.bos_token_id, actual.eos_token_id, actual.pad_token_id) == (
+        expected.bos_token_id,
+        expected.eos_token_id,
+        expected.pad_token_id,
+    )
+
+
+def test_a_nonstock_tokenizer_declaration_keeps_auto_resolution(model_dir, monkeypatch, tmp_path):
+    model_copy = tmp_path / "model"
+    shutil.copytree(model_dir, model_copy)
+    config_path = model_copy / "tokenizer_config.json"
+    values = json.loads(config_path.read_text())
+    values["tokenizer_class"] = "LlamaTokenizer"
+    config_path.write_text(json.dumps(values))
+
+    class FakeTokenizer:
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        bos_token = None
+        chat_template = None
+
+        def __len__(self):
+            return 2
+
+    fake = FakeTokenizer()
+    monkeypatch.setattr(
+        prepare_dataset_tool.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: fake
+    )
+
+    assert prepare_dataset_tool.load_tokenizer(_tokenizer_load_config(model_copy)) is fake
+
+
 class Runner:
     """Cold measurements in one directory: a new datasets cache and output per run, the worker count by env, and the
     CPUs a measurement pinned given back after it, as a fresh process would have them."""
