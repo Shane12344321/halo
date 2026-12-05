@@ -150,6 +150,26 @@ def test_a_threaded_read_of_a_nonstring_text_column_keeps_the_copy_path(tmp_path
     assert list((tmp_path / "cache").glob("parquet-*.arrow"))
 
 
+@pytest.mark.parametrize(("memory_multiplier", "in_memory"), [(2, False), (4, True)])
+def test_a_threaded_read_respects_the_host_memory_budget(tmp_path, monkeypatch, memory_multiplier, in_memory):
+    """At exactly a quarter of available RAM the input is small enough; below that budget it keeps the mmap path."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "samples.parquet"
+    _write_typed_parquet(path, 100)
+    with loading.pq.ParquetFile(str(path)) as parquet:
+        uncompressed = sum(
+            parquet.metadata.row_group(group).total_byte_size for group in range(parquet.metadata.num_row_groups)
+        )
+    monkeypatch.setattr(loading, "_available_host_ram_bytes", lambda: uncompressed * memory_multiplier)
+
+    with local_parquet_table_in_thread(str(path), "text") as read:
+        pass
+
+    assert read.error is None
+    assert (read.table is not None) == in_memory
+    assert bool(list((tmp_path / "cache").glob("parquet-*.arrow"))) != in_memory
+
+
 def test_a_failed_threaded_parquet_read_raises_on_exit(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     path = tmp_path / "samples.parquet"

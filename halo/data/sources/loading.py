@@ -75,6 +75,25 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
+# An in-memory Parquet input shares host RAM with tokenization and packing, so it may use at most this fraction of
+# what is currently free; larger inputs keep the streamed, memory-mapped copy.
+_IN_MEMORY_PARQUET_RAM_DIVISOR = 4
+
+
+def _available_host_ram_bytes() -> int | None:
+    """Currently available host RAM, or ``None`` where the platform cannot say."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+
 
 def _local_parquet_copy(path: str) -> tuple[str, str]:
     """``(fingerprint, path of the Arrow copy)`` of a local Parquet file, both keyed by its path, size and mtime, so a
@@ -176,14 +195,26 @@ def _has_string_field(schema: pa.Schema, name: str) -> bool:
 def local_parquet_table_in_thread(source: str, text_field: str) -> Iterator[_ThreadedLocalParquetRead]:
     """Decode a local Parquet file to memory while the block runs when its text column can take the fused raw-text
     pack. PyArrow's decoder releases the GIL, so the read overlaps the tokenizer load; forked pack workers then inherit
-    the immutable table copy-on-write and no temporary Arrow file is written. Ineligible inputs keep the copy-child
-    path, and a read failure raises on exit."""
+    the immutable table copy-on-write and no temporary Arrow file is written. Inputs without a string text column,
+    with unreadable metadata, or too large for a quarter of available host RAM keep the copy-child path, and a read
+    failure raises on exit."""
     read = _ThreadedLocalParquetRead()
     source_type, _bucket, path = parse_dataset_source(source)
     eligible = source_type == "local" and data_file_builder(path) == "parquet" and os.path.isfile(path)
     if eligible:
         try:
-            eligible = _has_string_field(pq.read_schema(path), text_field)
+            with pq.ParquetFile(path) as parquet:
+                schema = parquet.schema_arrow
+                metadata = parquet.metadata
+                uncompressed_bytes = sum(
+                    metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)
+                )
+            available = _available_host_ram_bytes()
+            eligible = (
+                _has_string_field(schema, text_field)
+                and available is not None
+                and uncompressed_bytes <= available // _IN_MEMORY_PARQUET_RAM_DIVISOR
+            )
         except Exception:
             eligible = False
     if not eligible:
