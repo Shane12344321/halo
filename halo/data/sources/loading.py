@@ -1,11 +1,26 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
+import contextlib
 import hashlib
 import os
 import pickle
+import uuid
 from collections.abc import Mapping
 
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+import pyarrow as pa
+import pyarrow.parquet as pq
+from datasets import (
+    Dataset,
+    DatasetDict,
+    DatasetInfo,
+    Features,
+    Split,
+    concatenate_datasets,
+    load_dataset,
+    load_from_disk,
+)
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import MemoryMappedTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -58,6 +73,34 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
+def _load_local_parquet(path: str) -> DatasetDict:
+    """``load_dataset("parquet")``'s ``train`` split, read in one streamed pass into an Arrow file under the datasets
+    cache and memory-mapped, so map workers reopen it by path; the builder adds a Hub request and its own bookkeeping.
+    The file and the fingerprint are keyed by the source's path, size and mtime, so a rewritten source reloads."""
+    stat = os.stat(path)
+    key = hashlib.md5(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+    target = os.path.join(datasets_cache_dir(), f"parquet-{key}.arrow")
+    with pq.ParquetFile(path) as parquet:
+        features = Features.from_arrow_schema(parquet.schema_arrow)
+        if not os.path.exists(target):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            # Published by rename, so a peer or a killed write never maps a partial file.
+            partial = f"{target}.tmp-{uuid.uuid4().hex}"
+            try:
+                with ArrowWriter(features=features, path=partial) as writer:
+                    for batch in parquet.iter_batches(batch_size=writer.writer_batch_size):
+                        writer.write_table(pa.Table.from_batches([batch]))
+                    writer.finalize()
+                os.replace(partial, target)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(partial)
+    train = Dataset(
+        MemoryMappedTable.from_file(target), info=DatasetInfo(features=features), split=Split.TRAIN, fingerprint=key
+    )
+    return DatasetDict({"train": train})
+
+
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
@@ -90,6 +133,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet":
+                return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
