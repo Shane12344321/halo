@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, Value
 from datasets.table import ConcatenationTable, MemoryMappedTable
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
@@ -40,8 +40,19 @@ def supports_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config:
 
 
 def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: int, text_field: str) -> pa.Table:
-    ids = [encode_text_document(text, tokenizer, eos_id, None) for text in batch[text_field].to_pylist()]
-    return Dataset.from_dict({"input_ids": ids}).data.table
+    texts = batch[text_field].to_pylist()
+    # Only bypass the stock HF call: a proxy exposes the wrapped backend, and subclasses may change the IDs.
+    if type(tokenizer) is PreTrainedTokenizerFast:
+        backend = tokenizer.backend_tokenizer
+        backend.no_padding()
+        backend.no_truncation()
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+        ids = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+        for row in ids:
+            row.append(eos_id)
+    else:
+        ids = [encode_text_document(text, tokenizer, eos_id, None) for text in texts]
+    return pa.Table.from_arrays([pa.array(ids, type=pa.list_(pa.int64()))], names=["input_ids"])
 
 
 def pack_text_dataset(
