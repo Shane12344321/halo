@@ -267,8 +267,11 @@ serialized.
 
 For a packed raw-text bake that appends EOS, each nonempty string contributes a document. On a plain string
 column the bake skips null and empty strings. The workers encode and pack whole batches of accepted documents
-without writing unpacked tokens or attention masks to disk. Multiple workers need a memory-mapped source for
-this path. Other bakes write intermediate datasets at the tokenize, filter, label and pack steps.
+without writing unpacked tokens or attention masks to disk. On this path, a local Parquet input whose
+uncompressed size is at most a quarter of available host RAM is decoded directly while the tokenizer loads.
+Larger or ineligible inputs are streamed to the memory-mapped Arrow copy. With multiple workers, the source
+must be memory-mapped except on Linux, where forked pack workers inherit an in-memory source copy-on-write.
+Other bakes write intermediate datasets at the tokenize, filter, label and pack steps.
 
 With a byte-level BPE tokenizer (no normalizer, an isolating `Split` regex then `ByteLevel`), such as Mistral's, a
 worker splits each document on the tokenizer's own pattern with Python `regex` and takes each piece's ids from a
