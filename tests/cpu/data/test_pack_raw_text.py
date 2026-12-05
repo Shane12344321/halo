@@ -9,9 +9,11 @@ from datasets import Dataset, load_from_disk
 from trl.data_utils import pack_dataset
 
 from halo.data.pipeline import coordinated_map
+from halo.data.pipeline.map_cache_key import rank_stable_dataset_id
 from halo.data.pipeline.text_rows import encode_text_document
+from halo.data.preprocessed import packed_text as packed_text_module
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.packed_text import _encode_documents
+from halo.data.preprocessed.packed_text import _encode_documents, pack_text_dataset
 from halo.data.preprocessed.preparation import preprocess_dataset
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -79,6 +81,26 @@ def test_an_in_memory_text_pack_uses_the_fork_pool(tmp_path, monkeypatch):
     assert used == [True]
     assert list(packed["input_ids"]) == list(reference["input_ids"])
     assert list(packed["seq_lengths"]) == list(reference["seq_lengths"])
+
+
+def test_an_in_memory_pack_cache_identity_follows_the_source_fingerprint(monkeypatch):
+    """``select_columns`` clears HF's fingerprint; without the source key two same-length in-memory corpora would both
+    key a coordinated pack as ``nofp`` and could reuse each other's rows."""
+    identities = []
+
+    def capture_pack(rows, *args, **kwargs):
+        identities.append(rank_stable_dataset_id(rows))
+        return rows
+
+    monkeypatch.setattr(packed_text_module, "coordinated_pack", capture_pack)
+    tokenizer = word_level_tokenizer(["one", "two"])
+    config = PreprocessingConfig(model_name_or_path="word-level", mode="text", pack_sequences=True, num_proc=1)
+
+    pack_text_dataset(Dataset.from_dict({"text": ["one"]}), tokenizer, config, "train")
+    pack_text_dataset(Dataset.from_dict({"text": ["two"]}), tokenizer, config, "train")
+
+    assert identities[0] != identities[1]
+    assert "nofp" not in identities
 
 
 def test_all_empty_strings_refuse_the_split(tmp_path, monkeypatch):
