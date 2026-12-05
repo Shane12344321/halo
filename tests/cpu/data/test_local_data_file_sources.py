@@ -86,7 +86,6 @@ def test_a_failed_data_file_load_shows_the_error_datasets_chained(tmp_path, monk
     assert CAST_ERROR in "".join(traceback.format_exception(raised.value))
 
 
-
 def _write_typed_parquet(path, rows: int, offset: int = 0) -> None:
     features = Features(
         {"text": Value("string"), "tags": List(Value("string")), "label": ClassLabel(names=["no", "yes"])}
@@ -141,7 +140,6 @@ def test_a_parquet_reload_reuses_its_arrow_copy_until_the_source_changes(tmp_pat
     assert changed._fingerprint != first._fingerprint
     assert changed["text"][1] == "row 1001"
     assert not [name for name in os.listdir(tmp_path / "cache") if ".tmp-" in name]
-
 
 
 def _partials(tmp_path) -> list[str]:
@@ -214,6 +212,7 @@ def test_any_other_source_runs_the_block_without_a_child(tmp_path):
     path.write_text("\n".join(json.dumps(row) for row in ROWS))
     with local_parquet_copy_in_child(str(path)):
         assert not multiprocessing.active_children()
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

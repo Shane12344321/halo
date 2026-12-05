@@ -87,11 +87,13 @@ def _write_local_parquet_copy(path: str, target: str, partial: str) -> None:
     a partial file."""
     os.makedirs(os.path.dirname(target), exist_ok=True)
     try:
-        with pq.ParquetFile(path) as parquet:
-            with ArrowWriter(features=Features.from_arrow_schema(parquet.schema_arrow), path=partial) as writer:
-                for batch in parquet.iter_batches(batch_size=writer.writer_batch_size):
-                    writer.write_table(pa.Table.from_batches([batch]))
-                writer.finalize()
+        with (
+            pq.ParquetFile(path) as parquet,
+            ArrowWriter(features=Features.from_arrow_schema(parquet.schema_arrow), path=partial) as writer,
+        ):
+            for batch in parquet.iter_batches(batch_size=writer.writer_batch_size):
+                writer.write_table(pa.Table.from_batches([batch]))
+            writer.finalize()
         os.replace(partial, target)
     finally:
         with contextlib.suppress(FileNotFoundError):
