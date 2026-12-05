@@ -1,11 +1,16 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import contextlib
+import errno
+import json
 import logging
 import os
 from dataclasses import asdict
 from typing import Any
 
 from datasets import Dataset, DatasetDict
+from datasets import config as datasets_config
+from datasets.table import ConcatenationTable, MemoryMappedTable
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
@@ -18,6 +23,9 @@ from halo.data.vlm_detection import carried_image_columns
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
+
+# Errnos indicating hardlinks are unsupported between source and destination, where copying via save_to_disk applies.
+_LINK_FALLBACK_ERRNOS = frozenset({errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK})
 
 
 def shard_dataset(
@@ -164,6 +172,99 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+def _has_embeddable_feature(feature: Any) -> bool:
+    """Whether ``feature`` (recursively) carries an external-media type that ``save_to_disk`` embeds into Arrow."""
+    if hasattr(feature, "embed_storage"):
+        return True
+    if isinstance(feature, dict):
+        return any(_has_embeddable_feature(value) for value in feature.values())
+    if isinstance(feature, (list, tuple)):
+        return any(_has_embeddable_feature(item) for item in feature)
+    inner = getattr(feature, "feature", None)
+    return inner is not None and _has_embeddable_feature(inner)
+
+
+def _resolve_whole_arrow_files(split_data: Dataset) -> list[str] | None:
+    """Ordered on-disk Arrow files backing ``split_data`` unmodified, or None when ``save_to_disk`` must rewrite it."""
+    if (
+        split_data._indices is not None
+        or split_data.list_indexes()
+        or not len(split_data)
+        or split_data._info.features is None
+        or _has_embeddable_feature(split_data.features)
+    ):
+        return None
+    table = split_data.data
+    if isinstance(table, MemoryMappedTable):
+        blocks = [table]
+    elif isinstance(table, ConcatenationTable):
+        if not all(len(row) == 1 for row in table.blocks):
+            return None
+        blocks = [row[0] for row in table.blocks]
+    else:
+        return None
+    paths: list[str] = []
+    for block in blocks:
+        if (
+            not isinstance(block, MemoryMappedTable)
+            or any(op != "replace_schema_metadata" for op, _, _ in block.replays)
+            or not os.path.isfile(block.path)
+        ):
+            return None
+        paths.append(block.path)
+    return paths or None
+
+
+def _try_link_split_to_disk(split_data: Dataset, split_dir: str) -> bool:
+    """Hardlink unmodified Arrow cache file(s) directly into ``split_dir`` with ``datasets`` state/info sidecars.
+    Returns False only when the split cannot be linked (in-memory, sliced, media-bearing, or cross-device)."""
+    paths = _resolve_whole_arrow_files(split_data)
+    if paths is None:
+        return False
+    resolved_dst = os.path.realpath(split_dir)
+    if any(os.path.realpath(os.path.dirname(src)) == resolved_dst for src in paths):
+        return False
+    try:
+        for val in split_data._format_kwargs.values():
+            json.dumps(val)
+    except TypeError:
+        return False
+
+    os.makedirs(split_dir, exist_ok=True)
+    num_files = len(paths)
+    data_files: list[dict[str, str]] = []
+    linked: list[str] = []
+    try:
+        for idx, src in enumerate(paths):
+            filename = f"data-{idx:05d}-of-{num_files:05d}.arrow"
+            dst = os.path.join(split_dir, filename)
+            os.link(src, dst)
+            linked.append(dst)
+            data_files.append({"filename": filename})
+    except OSError as exc:
+        for dst in linked:
+            with contextlib.suppress(OSError):
+                os.unlink(dst)
+        if exc.errno in _LINK_FALLBACK_ERRNOS:
+            return False
+        raise
+
+    state = {
+        "_data_files": data_files,
+        "_fingerprint": split_data._fingerprint,
+        "_format_columns": split_data._format_columns,
+        "_format_kwargs": split_data._format_kwargs,
+        "_format_type": split_data._format_type,
+        "_output_all_columns": split_data._output_all_columns,
+        "_split": str(split_data.split) if split_data.split is not None else split_data.split,
+    }
+    state_path = os.path.join(split_dir, datasets_config.DATASET_STATE_JSON_FILENAME)
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+    split_data._info.write_to_directory(split_dir)
+    return True
+
+
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
@@ -180,7 +281,13 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        dict_path = os.path.join(output_dir, datasets_config.DATASETDICT_JSON_FILENAME)
+        with open(dict_path, "w", encoding="utf-8") as handle:
+            json.dump({"splits": list(splits)}, handle)
+        for split_name, split_data in splits.items():
+            split_dir = os.path.join(output_dir, split_name)
+            if not _try_link_split_to_disk(split_data, split_dir):
+                split_data.save_to_disk(split_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
