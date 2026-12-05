@@ -6,6 +6,7 @@ token, and every other tokenizer encode through ``encode_batch_fast``."""
 import itertools
 import json
 import logging
+import re
 
 import regex
 from tokenizers import Regex, Tokenizer, models, pre_tokenizers
@@ -14,6 +15,40 @@ logger = logging.getLogger(__name__)
 
 # Pieces one process caches; past it a miss still encodes through the model, uncached, so memory stays bounded.
 _MAX_CACHED_PIECES = 1 << 20
+
+# Extracts only non-ASCII characters in C so non-ASCII documents avoid boxing every ASCII character into a set.
+_NON_ASCII_CHARS = re.compile(r"[^\x00-\x7f]").findall
+
+# ASCII equivalents for Unicode character-class atoms inside and outside ``[...]``.
+_ASCII_SET_ATOMS = {
+    r"\p{L}": "A-Za-z",
+    r"\p{Lu}": "A-Z",
+    r"\p{Ll}": "a-z",
+    r"\p{Lt}": "",
+    r"\p{Lm}": "",
+    r"\p{Lo}": "",
+    r"\p{M}": "",
+    r"\p{N}": "0-9",
+    r"\s": r" \t\n\r\f\v",
+    r"\d": "0-9",
+    r"\w": "A-Za-z0-9_",
+}
+_ASCII_OUTSIDE_ATOMS = {
+    r"\p{L}": "[A-Za-z]",
+    r"\p{Lu}": "[A-Z]",
+    r"\p{Ll}": "[a-z]",
+    r"\p{N}": "[0-9]",
+    r"\s": r"[ \t\n\r\f\v]",
+    r"\S": r"[^ \t\n\r\f\v]",
+    r"\d": "[0-9]",
+    r"\w": "[A-Za-z0-9_]",
+}
+# Complement shorthands agree with ASCII negation on any non-ASCII char that does not match their positive class.
+_COMPLEMENT_POSITIVE = {r"\S": r"\s", r"\D": r"\d", r"\W": r"\w"}
+
+# Exact algebraic factoring of the Mistral/Tekken upper+lower dual branch to eliminate C-engine backtracking.
+_MISTRAL_DUAL_ASCII = r"[^\r\nA-Za-z0-9]?[A-Z]*[a-z]+|[^\r\nA-Za-z0-9]?[A-Z]+[a-z]*"
+_MISTRAL_FACTORED_ASCII = r" [a-z]++|[^\r\nA-Za-z0-9]?(?:[a-z]++|[A-Z]++[a-z]*+)"
 
 # One step of a split pattern outside and inside a character class, whose meaning the two regex engines share once
 # their character classes agree. A step neither matches (a capture group, an anchor, ``.``, ``\b``, a nested or
@@ -69,6 +104,53 @@ def _pattern_atoms(pattern: str) -> list[str] | None:
     return sorted(atoms) if not groups and not in_set else None
 
 
+def _compile_ascii_pattern(pattern: str) -> re.Pattern | None:
+    """Stdlib C ``re`` pattern matching ``pattern`` on ASCII and non-atom Unicode punctuation, or ``None`` if an atom
+    has no ASCII equivalent."""
+    parts: list[str] = []
+    in_set = False
+    set_has_item = False
+    position = 0
+    while position < len(pattern):
+        step = (_SET_STEP if in_set else _PATTERN_STEP).match(pattern, position)
+        if step is None:
+            return None
+        kind, text = step.lastgroup, step.group()
+        if kind == "atom":
+            mapped = (_ASCII_SET_ATOMS if in_set else _ASCII_OUTSIDE_ATOMS).get(text)
+            if mapped is None:
+                return None
+            if mapped:
+                parts.append(mapped)
+                if in_set:
+                    set_has_item = True
+        elif kind == "set":
+            in_set = True
+            set_has_item = False
+            parts.append(text)
+        elif kind == "end":
+            if not set_has_item:
+                return None
+            in_set = False
+            parts.append(text)
+        else:
+            parts.append(text)
+            if in_set:
+                set_has_item = True
+        position = step.end()
+    if in_set:
+        return None
+    ascii_pat = "".join(parts)
+    if _MISTRAL_DUAL_ASCII in ascii_pat:
+        ascii_pat = ascii_pat.replace(_MISTRAL_DUAL_ASCII, _MISTRAL_FACTORED_ASCII)
+        ascii_pat = ascii_pat.replace(r" ?[^ \t\n\r\f\vA-Za-z0-9]+[\r\n/]*", r" ?[^ \t\n\r\f\vA-Za-z0-9]++[\r\n/]*+")
+        ascii_pat = ascii_pat.replace(r"[ \t\n\r\f\v]*[\r\n]+", r"[ \t\n\r\f\v]*[\r\n]++")
+    try:
+        return re.compile(ascii_pat, re.ASCII)
+    except re.error:
+        return None
+
+
 def _trie_pattern(words: list[str]) -> str:
     """One alternation matching any of ``words``, factored by prefix so a search tests each position once."""
     trie: dict = {}
@@ -79,7 +161,7 @@ def _trie_pattern(words: list[str]) -> str:
         node[""] = {}
 
     def branch(node: dict) -> str:
-        arms = [regex.escape(char) + branch(child) for char, child in sorted(node.items()) if char]
+        arms = [re.escape(char) + branch(child) for char, child in sorted(node.items()) if char]
         if not arms:
             return ""
         body = arms[0] if len(arms) == 1 and "" not in node else f"(?:{'|'.join(arms)})"
@@ -109,24 +191,61 @@ class PieceEncoder:
 
     def __init__(self, backend: Tokenizer, pattern: str, atoms: list[str], byte_chars: dict[int, str]) -> None:
         self._backend = backend
-        self._split = regex.compile(f"({pattern})").split
+        self._uni_findall = regex.compile(pattern).findall
+        self._uni_split = regex.compile(f"({pattern})").split
+        ascii_re = _compile_ascii_pattern(pattern)
+        self._ascii_findall = ascii_re.findall if ascii_re is not None else None
+        self._ascii_split = re.compile(f"({ascii_re.pattern})", re.ASCII).split if ascii_re is not None else None
         self._atoms = [(regex.compile(atom), pre_tokenizers.Split(Regex(atom), behavior="removed")) for atom in atoms]
+        positive_atoms = sorted({_COMPLEMENT_POSITIVE.get(atom, atom) for atom in atoms})
+        self._positive_atoms = [regex.compile(atom) for atom in positive_atoms]
         self._piece_ids = _PieceIds(backend.model, byte_chars)
         added = [token.content for token in backend.get_added_tokens_decoder().values() if token.content]
-        self._added_firsts = frozenset(word[0] for word in added)
-        self._added = regex.compile(_trie_pattern(added)) if added else None
+        self._added_firsts = tuple(sorted({word[0] for word in added}))
+        self._added = re.compile(_trie_pattern(added)) if added else None
         self._checked: set[str] = set()
         self._disputed: set[str] = set()
+        self._non_ascii_atom_hits: set[str] = set()
 
     def encode(self, texts: list[str]) -> list[list[int]]:
         ids: list[list[int] | None] = []
         stock = []
+        piece_get = self._piece_ids.__getitem__
+        chain_iter = itertools.chain.from_iterable
+        added_firsts = self._added_firsts
+        added_search = self._added.search if self._added is not None else None
+        ascii_findall = self._ascii_findall
+        ascii_split = self._ascii_split
+        uni_findall = self._uni_findall
+        uni_split = self._uni_split
+        non_ascii_atom_hits = self._non_ascii_atom_hits
+        non_ascii_chars = _NON_ASCII_CHARS
+
         for index, text in enumerate(texts):
-            if self._splits_alike(text):
-                ids.append(list(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, self._split(text)))))
-            else:
+            if added_search is not None and any(ch in text for ch in added_firsts) and added_search(text) is not None:
                 ids.append(None)
                 stock.append(index)
+                continue
+            if text.isascii():
+                use_ascii = ascii_findall is not None
+            else:
+                na_chars = set(non_ascii_chars(text))
+                if not self.classes_alike(na_chars):
+                    ids.append(None)
+                    stock.append(index)
+                    continue
+                use_ascii = ascii_findall is not None and non_ascii_atom_hits.isdisjoint(na_chars)
+
+            if use_ascii:
+                pieces = ascii_findall(text)
+                if sum(map(len, pieces)) != len(text):
+                    assert ascii_split is not None
+                    pieces = ascii_split(text)
+            else:
+                pieces = uni_findall(text)
+                if sum(map(len, pieces)) != len(text):
+                    pieces = uni_split(text)
+            ids.append(list(chain_iter(map(piece_get, pieces))))
         if stock:
             encodings = self._backend.encode_batch_fast([texts[index] for index in stock], add_special_tokens=False)
             for index, encoding in zip(stock, encodings, strict=True):
@@ -142,14 +261,13 @@ class PieceEncoder:
             for matcher, split in self._atoms:
                 outside = set("".join(piece for piece, _ in split.pre_tokenize_str(sample)))
                 self._disputed |= (unchecked - outside) ^ set(matcher.findall(sample))
+            non_ascii = {char for char in unchecked if ord(char) >= 128}
+            if non_ascii:
+                na_sample = "".join(sorted(non_ascii))
+                for matcher in self._positive_atoms:
+                    self._non_ascii_atom_hits.update(matcher.findall(na_sample))
             self._checked |= unchecked
         return self._disputed.isdisjoint(chars)
-
-    def _splits_alike(self, text: str) -> bool:
-        """Whether the stock encoder cuts ``text`` into these pieces: no added token inside, no disputed character."""
-        if self._added is not None and not self._added_firsts.isdisjoint(text) and self._added.search(text):
-            return False
-        return text.isascii() or self.classes_alike(set(text))
 
 
 def _byte_chars(byte_level: pre_tokenizers.ByteLevel) -> dict[int, str] | None:
