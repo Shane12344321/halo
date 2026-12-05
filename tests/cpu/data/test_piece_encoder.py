@@ -5,7 +5,7 @@ import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
 from halo.data.pipeline import piece_encoder
-from halo.data.pipeline.piece_encoder import _pattern_atoms, build_piece_encoder, encode_ids
+from halo.data.pipeline.piece_encoder import _compile_ascii_pattern, _pattern_atoms, build_piece_encoder, encode_ids
 
 # Mistral Small 4's split pattern.
 MISTRAL_PATTERN = (
@@ -129,6 +129,34 @@ def test_the_pattern_check_names_each_class_and_refuses_what_it_cannot_compare()
         "(?:a",
     ):
         assert _pattern_atoms(refused) is None, refused
+
+
+def test_ascii_fast_pattern_compiles_for_supported_patterns_and_refuses_unsupported():
+    assert _compile_ascii_pattern(MISTRAL_PATTERN) is not None
+    assert _compile_ascii_pattern(QWEN_PATTERN) is not None
+    for unsupported in (r"\P{L}+", r"\p{M}+", r"[\p{M}]+", r"\D+"):
+        assert _compile_ascii_pattern(unsupported) is None, unsupported
+
+
+def test_non_ascii_punctuation_uses_ascii_re_while_unicode_words_and_spaces_use_unicode_re():
+    backend = _byte_level_bpe(MISTRAL_PATTERN)
+    encoder = build_piece_encoder(backend)
+    assert encoder is not None
+    punct_doc = "Smart “quotes” — em-dash ©®™ ±×÷ … 😀"
+    word_doc = "Über Straßen\u00a0e\u0301cole"
+    assert encoder.encode([punct_doc, word_doc]) == _stock(backend, [punct_doc, word_doc])
+    punct_na = {ch for ch in punct_doc if ord(ch) >= 128}
+    assert encoder._non_ascii_atom_hits.isdisjoint(punct_na)
+    assert {"Ü", "ß", "\u00a0", "\u0301"} <= encoder._non_ascii_atom_hits
+
+
+def test_findall_completeness_guard_falls_back_to_split_when_pattern_has_gaps():
+    gap_pattern = r"[A-Za-z]+|[0-9]+"
+    backend = _byte_level_bpe(gap_pattern)
+    encoder = build_piece_encoder(backend)
+    assert encoder is not None
+    samples = ["hello, world! 123 --- foo\nbar", "   ", "café! 42"]
+    assert encoder.encode(samples) == _stock(backend, samples)
 
 
 if __name__ == "__main__":
