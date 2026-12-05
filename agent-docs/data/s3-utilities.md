@@ -26,6 +26,10 @@ it needs:
 - Local is everything else: an absolute, `./` or `../` path, a `file://` URI (prefix stripped), any path ending in
   `.jsonl`, `.json`, `.parquet`, `.arrow` or `.csv`, and a relative path with no slash or more than one.
 
+A local `.parquet` file is read in one PyArrow pass into an Arrow file under `HF_DATASETS_CACHE`, named after the
+file's path, size and modification time, and memory-mapped as the `train` split; a later load reuses it until the file
+changes. The other data files load through `datasets.load_dataset`.
+
 A Hub-shaped path that also names a local directory (`preprocessed/my_dataset` beside a directory of that name) is
 refused by every reader: training, `prepare_dataset.py --input`, the eval runner and the deduplication tool. Write
 `./preprocessed/my_dataset` or an absolute path for the directory, without a `:config` or `@split` suffix, since a
