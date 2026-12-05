@@ -2,10 +2,11 @@
 
 import contextlib
 import hashlib
+import multiprocessing
 import os
 import pickle
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -73,32 +74,76 @@ _DEFAULT_DATA_SEED = 42
 _UNDECLARED = object()
 
 
-def _load_local_parquet(path: str) -> DatasetDict:
-    """``load_dataset("parquet")``'s ``train`` split, read in one streamed pass into an Arrow file under the datasets
-    cache and memory-mapped, so map workers reopen it by path; the builder adds a Hub request and its own bookkeeping.
-    The file and the fingerprint are keyed by the source's path, size and mtime, so a rewritten source reloads."""
+def _local_parquet_copy(path: str) -> tuple[str, str]:
+    """``(fingerprint, path of the Arrow copy)`` of a local Parquet file, both keyed by its path, size and mtime, so a
+    rewritten source reloads."""
     stat = os.stat(path)
     key = hashlib.md5(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
-    target = os.path.join(datasets_cache_dir(), f"parquet-{key}.arrow")
-    with pq.ParquetFile(path) as parquet:
-        features = Features.from_arrow_schema(parquet.schema_arrow)
-        if not os.path.exists(target):
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            # Published by rename, so a peer or a killed write never maps a partial file.
-            partial = f"{target}.tmp-{uuid.uuid4().hex}"
-            try:
-                with ArrowWriter(features=features, path=partial) as writer:
-                    for batch in parquet.iter_batches(batch_size=writer.writer_batch_size):
-                        writer.write_table(pa.Table.from_batches([batch]))
-                    writer.finalize()
-                os.replace(partial, target)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(partial)
+    return key, os.path.join(datasets_cache_dir(), f"parquet-{key}.arrow")
+
+
+def _write_local_parquet_copy(path: str, target: str, partial: str) -> None:
+    """Stream ``path`` into ``partial`` and publish it as ``target`` by rename, so a peer or a killed write never maps
+    a partial file."""
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    try:
+        with pq.ParquetFile(path) as parquet:
+            with ArrowWriter(features=Features.from_arrow_schema(parquet.schema_arrow), path=partial) as writer:
+                for batch in parquet.iter_batches(batch_size=writer.writer_batch_size):
+                    writer.write_table(pa.Table.from_batches([batch]))
+                writer.finalize()
+        os.replace(partial, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial)
+
+
+def _load_local_parquet(path: str) -> DatasetDict:
+    """``load_dataset("parquet")``'s ``train`` split, read in one streamed pass into an Arrow file under the datasets
+    cache and memory-mapped, so map workers reopen it by path; the builder adds a Hub request and its bookkeeping."""
+    key, target = _local_parquet_copy(path)
+    if not os.path.exists(target):
+        _write_local_parquet_copy(path, target, f"{target}.tmp-{uuid.uuid4().hex}")
+    features = Features.from_arrow_schema(pq.read_schema(path))
     train = Dataset(
         MemoryMappedTable.from_file(target), info=DatasetInfo(features=features), split=Split.TRAIN, fingerprint=key
     )
     return DatasetDict({"train": train})
+
+
+@contextlib.contextmanager
+def local_parquet_copy_in_child(source: str) -> Iterator[None]:
+    """While the block runs, a forked child writes a local Parquet ``source``'s Arrow copy, which
+    :func:`load_dataset_from_source` then maps without writing it again; any other source runs the block alone. The
+    child has its own GIL, so it overlaps the block's Python work, which threads here do not. A failed copy raises on
+    exit; a raising block kills the child and removes its partial file. Single-process callers only."""
+    source_type, _bucket, path = parse_dataset_source(source)
+    if source_type != "local" or data_file_builder(path) != "parquet" or not os.path.isfile(path):
+        yield
+        return
+    _key, target = _local_parquet_copy(path)
+    if os.path.exists(target):
+        yield
+        return
+    partial = f"{target}.tmp-{uuid.uuid4().hex}"
+    child = multiprocessing.get_context("fork").Process(
+        target=_write_local_parquet_copy, args=(path, target, partial), name="parquet-copy"
+    )
+    child.start()
+    try:
+        yield
+    except BaseException:
+        child.kill()
+        raise
+    finally:
+        child.join()
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial)
+    if child.exitcode:
+        raise RuntimeError(
+            f"Writing the Arrow copy of {path} failed in its child process (exit code {child.exitcode}); the child's "
+            f"traceback precedes this error."
+        )
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:

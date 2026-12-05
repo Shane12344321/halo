@@ -2,7 +2,9 @@
 ``load_from_disk``-only route reads just ``save_to_disk`` directories."""
 
 import json
+import multiprocessing
 import os
+import time
 import traceback
 
 import pytest
@@ -13,7 +15,7 @@ from datasets.table import MemoryMappedTable
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.packed_text import supports_text_pack
 from halo.data.sources import loading
-from halo.data.sources.loading import load_dataset_from_source, load_datasets
+from halo.data.sources.loading import load_dataset_from_source, load_datasets, local_parquet_copy_in_child
 from halo.data.sources.paths import parse_dataset_source
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -140,6 +142,78 @@ def test_a_parquet_reload_reuses_its_arrow_copy_until_the_source_changes(tmp_pat
     assert changed["text"][1] == "row 1001"
     assert not [name for name in os.listdir(tmp_path / "cache") if ".tmp-" in name]
 
+
+
+def _partials(tmp_path) -> list[str]:
+    cache = tmp_path / "cache"
+    return [name for name in os.listdir(cache) if ".tmp-" in name] if cache.exists() else []
+
+
+def test_a_parquet_copy_written_in_a_child_is_mapped_without_a_second_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path, writer_pid = tmp_path / "samples.parquet", tmp_path / "writer.pid"
+    _write_typed_parquet(path, 1500)
+    write = loading._write_local_parquet_copy
+
+    def recorded_write(*args):
+        writer_pid.write_text(str(os.getpid()))
+        write(*args)
+
+    monkeypatch.setattr(loading, "_write_local_parquet_copy", recorded_write)
+    with local_parquet_copy_in_child(str(path)):
+        pass
+    monkeypatch.setattr(loading, "_write_local_parquet_copy", lambda *args: pytest.fail("the copy was written twice"))
+    train = load_dataset_from_source(str(path))["train"]
+
+    assert int(writer_pid.read_text()) != os.getpid()
+    reference = load_dataset("parquet", data_files=str(path), cache_dir=str(tmp_path / "reference"))["train"]
+    assert train.features == reference.features and train.data.table.equals(reference.data.table)
+    assert not multiprocessing.active_children()
+
+
+def test_a_failed_child_copy_raises_and_leaves_no_partial_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "samples.parquet"
+    _write_typed_parquet(path, 10)
+
+    def failing_write(path, target, partial):
+        os.makedirs(os.path.dirname(partial), exist_ok=True)
+        open(partial, "w").close()
+        raise ValueError("unreadable row group")
+
+    monkeypatch.setattr(loading, "_write_local_parquet_copy", failing_write)
+    with pytest.raises(RuntimeError, match="failed in its child process"), local_parquet_copy_in_child(str(path)):
+        pass
+    assert not _partials(tmp_path) and not multiprocessing.active_children()
+
+
+def test_a_raising_block_kills_the_child_and_removes_its_partial_file(tmp_path, monkeypatch):
+    """A failed tokenizer load must not wait out the copy of a large input, nor leave its half."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path, started = tmp_path / "samples.parquet", tmp_path / "started"
+    _write_typed_parquet(path, 10)
+
+    def stalled_write(path, target, partial):
+        os.makedirs(os.path.dirname(partial), exist_ok=True)
+        open(partial, "w").close()
+        started.touch()
+        time.sleep(60)
+
+    monkeypatch.setattr(loading, "_write_local_parquet_copy", stalled_write)
+    began = time.monotonic()
+    with pytest.raises(OSError, match="no tokenizer"), local_parquet_copy_in_child(str(path)):
+        while not started.exists():
+            time.sleep(0.01)
+        raise OSError("no tokenizer")
+    assert time.monotonic() - began < 30
+    assert not _partials(tmp_path) and not multiprocessing.active_children()
+
+
+def test_any_other_source_runs_the_block_without_a_child(tmp_path):
+    path = tmp_path / "samples.jsonl"
+    path.write_text("\n".join(json.dumps(row) for row in ROWS))
+    with local_parquet_copy_in_child(str(path)):
+        assert not multiprocessing.active_children()
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

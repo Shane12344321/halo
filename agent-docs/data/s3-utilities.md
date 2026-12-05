@@ -28,7 +28,9 @@ it needs:
 
 A local `.parquet` file is read in one PyArrow pass into an Arrow file under `HF_DATASETS_CACHE`, named after the
 file's path, size and modification time, and memory-mapped as the `train` split; a later load reuses it until the file
-changes. The other data files load through `datasets.load_dataset`.
+changes. `prepare_dataset.py` writes that copy in a forked child process while it loads the tokenizer, since the two
+loads hold the GIL in turn and threads would not overlap them. The other data files load through
+`datasets.load_dataset`.
 
 A Hub-shaped path that also names a local directory (`preprocessed/my_dataset` beside a directory of that name) is
 refused by every reader: training, `prepare_dataset.py --input`, the eval runner and the deduplication tool. Write
