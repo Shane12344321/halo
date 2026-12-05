@@ -7,7 +7,6 @@ import logging
 import os
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -345,12 +344,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        # The input's decode and write release the GIL, so the tokenizer loads beside it. The input stays on the main
-        # thread, where a signal interrupts it, and the join waits only on the tokenizer.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            loading = pool.submit(load_vlm_processor if config.is_vlm else load_tokenizer, config)
-            dataset = load_input_dataset(args)
-            tokenizer_or_processor = loading.result()
+        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+        dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

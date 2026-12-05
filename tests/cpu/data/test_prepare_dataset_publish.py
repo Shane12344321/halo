@@ -7,7 +7,6 @@ training's, and tokenizer overrides reach ``PreprocessingConfig``."""
 import os
 import re
 import sys
-import threading
 import types
 
 import pytest
@@ -286,49 +285,6 @@ def _bake_into(output_dir, **kwargs):
     return {
         "metadata": types.SimpleNamespace(total_train_examples=1, total_test_examples=0, num_shards=1, packed=False)
     }
-
-
-def _meeting(barrier: threading.Barrier, threads: set, result=None, error: Exception | None = None):
-    """A load that waits at ``barrier`` on its own thread, so two loads run one after the other break it."""
-
-    def load(_):
-        threads.add(threading.get_ident())
-        barrier.wait()
-        if error is not None:
-            raise error
-        return result
-
-    return load
-
-
-def _alive(threads: set) -> list[threading.Thread]:
-    main = threading.current_thread()
-    return [thread for thread in threading.enumerate() if thread.ident in threads and thread is not main]
-
-
-def test_the_tokenizer_loads_while_the_input_loads_and_no_thread_outlives_them(tmp_path, monkeypatch):
-    barrier, threads = threading.Barrier(2, timeout=5), set()
-    _stub_main(monkeypatch, tmp_path, str(tmp_path / "out"), _bake_into)
-    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", _meeting(barrier, threads, object()))
-    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _meeting(barrier, threads, DatasetDict()))
-
-    prepare_dataset.main()
-
-    assert threading.get_ident() in threads and len(threads) == 2, "the input must load on the main thread"
-    assert not _alive(threads)
-
-
-def test_a_failed_tokenizer_load_raises_once_the_input_has_loaded(tmp_path, monkeypatch):
-    barrier, threads = threading.Barrier(2, timeout=5), set()
-    _stub_main(monkeypatch, tmp_path, str(tmp_path / "out"), lambda **kwargs: pytest.fail("the bake ran"))
-    monkeypatch.setattr(
-        prepare_dataset_tool, "load_tokenizer", _meeting(barrier, threads, error=OSError("no tokenizer.json"))
-    )
-    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _meeting(barrier, threads, DatasetDict()))
-
-    with pytest.raises(OSError, match="no tokenizer.json"):
-        prepare_dataset.main()
-    assert threading.get_ident() in threads and not _alive(threads)
 
 
 def test_an_existing_remote_output_is_refused_before_the_input_loads(tmp_path, monkeypatch):
