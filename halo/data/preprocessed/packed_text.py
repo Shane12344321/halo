@@ -9,6 +9,7 @@ from datasets.table import ConcatenationTable, MemoryMappedTable
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.piece_encoder import encode_ids
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.pipeline.text_rows import encode_text_document
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -47,7 +48,7 @@ def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: i
         backend.no_padding()
         backend.no_truncation()
         backend.encode_special_tokens = tokenizer.split_special_tokens
-        ids = [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+        ids = encode_ids(backend, texts)
         for row in ids:
             row.append(eos_id)
     else:
