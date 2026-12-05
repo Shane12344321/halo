@@ -2,11 +2,14 @@
 
 from itertools import groupby
 
+import pyarrow as pa
 import pytest
 from datasets import Dataset, load_from_disk
 from trl.data_utils import pack_dataset
 
+from halo.data.pipeline.text_rows import encode_text_document
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.packed_text import _encode_documents
 from halo.data.preprocessed.preparation import preprocess_dataset
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -54,6 +57,32 @@ def test_all_empty_strings_refuse_the_split(tmp_path, monkeypatch):
     config = PreprocessingConfig(model_name_or_path="word-level", mode="text", pack_sequences=True, num_proc=1)
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         preprocess_dataset(Dataset.from_dict({"text": ["", None]}), word_level_tokenizer(), config)
+
+
+@pytest.mark.parametrize("split_special_tokens", [True, False])
+def test_batch_ids_match_scalar_with_stale_padding_and_truncation(split_special_tokens):
+    tokenizer = word_level_tokenizer(["one", "two"])
+    tokenizer.split_special_tokens = split_special_tokens
+    texts = ["one<eos>two", " \t\n", "one two one", "<unk><eos>", "\u00e9", ""]
+    eos = tokenizer.eos_token_id
+    expected = [encode_text_document(text, tokenizer, eos, None) for text in texts]
+    tokenizer.backend_tokenizer.enable_padding(length=8)
+    tokenizer.backend_tokenizer.enable_truncation(max_length=1)
+    tokenizer.backend_tokenizer.encode_special_tokens = not split_special_tokens
+    assert _encode_documents(pa.table({"body": texts}), tokenizer, eos, "body")["input_ids"].to_pylist() == expected
+
+
+def test_pack_encoder_uses_custom_call_not_forwarded_backend():
+    class ScalarTokenizer:
+        backend_tokenizer = word_level_tokenizer().backend_tokenizer
+
+        def __call__(self, text, *, add_special_tokens, truncation):
+            assert not add_special_tokens and not truncation
+            return {"input_ids": list(text.encode())}
+
+    texts, tokenizer, eos = ["<eos>", " ", "two"], ScalarTokenizer(), 1
+    expected = [encode_text_document(text, tokenizer, eos, None) for text in texts]
+    assert _encode_documents(pa.table({"body": texts}), tokenizer, eos, "body")["input_ids"].to_pylist() == expected
 
 
 if __name__ == "__main__":
