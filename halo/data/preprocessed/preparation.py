@@ -10,6 +10,7 @@ from datasets import Dataset, DatasetDict
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
+from halo.data.preprocessed.packed_text import pack_text_dataset, supports_text_pack
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
@@ -128,6 +129,9 @@ def _tokenize_splits(
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
+            continue
+        if supports_text_pack(split_data, tokenizer_or_processor, config):
+            tokenized[split] = pack_text_dataset(split_data, tokenizer_or_processor, config, split)
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:

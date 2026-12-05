@@ -265,9 +265,12 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
-scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
-copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
+For a packed raw-text bake that appends EOS, each nonempty string contributes a document. On a plain string
+column the bake skips null and empty strings. The workers encode and pack whole batches of accepted documents
+without writing unpacked tokens or attention masks to disk. Multiple workers need a memory-mapped source for
+this path. Other bakes write intermediate datasets at the tokenize, filter, label and pack steps.
+The scratch directory under `HF_DATASETS_CACHE` holds these intermediates until the bake ends; an S3 or Hub output
+also needs space for the baked dataset. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
