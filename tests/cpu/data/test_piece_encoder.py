@@ -5,7 +5,13 @@ import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
 from halo.data.pipeline import piece_encoder
-from halo.data.pipeline.piece_encoder import _compile_ascii_pattern, _pattern_atoms, build_piece_encoder, encode_ids
+from halo.data.pipeline.piece_encoder import (
+    _compile_ascii_pattern,
+    _compile_latin1_pattern,
+    _pattern_atoms,
+    build_piece_encoder,
+    encode_ids,
+)
 
 # Mistral Small 4's split pattern.
 MISTRAL_PATTERN = (
@@ -134,20 +140,28 @@ def test_the_pattern_check_names_each_class_and_refuses_what_it_cannot_compare()
 def test_ascii_fast_pattern_compiles_for_supported_patterns_and_refuses_unsupported():
     assert _compile_ascii_pattern(MISTRAL_PATTERN) is not None
     assert _compile_ascii_pattern(QWEN_PATTERN) is not None
+    assert _compile_latin1_pattern(MISTRAL_PATTERN) is not None
+    assert _compile_latin1_pattern(QWEN_PATTERN) is not None
     for unsupported in (r"\P{L}+", r"\p{M}+", r"[\p{M}]+", r"\D+"):
         assert _compile_ascii_pattern(unsupported) is None, unsupported
 
 
-def test_non_ascii_punctuation_uses_ascii_re_while_unicode_words_and_spaces_use_unicode_re():
+def test_non_ascii_punctuation_uses_ascii_re_while_latin1_and_unicode_route_to_their_tiers():
     backend = _byte_level_bpe(MISTRAL_PATTERN)
     encoder = build_piece_encoder(backend)
     assert encoder is not None
+    assert encoder._is_total is True
     punct_doc = "Smart “quotes” — em-dash ©®™ ±×÷ … 😀"
-    word_doc = "Über Straßen\u00a0e\u0301cole"
-    assert encoder.encode([punct_doc, word_doc]) == _stock(backend, [punct_doc, word_doc])
+    latin1_doc = "Über Straßen\u00a0café naïve"
+    unicode_doc = "e\u0301cole 中文"
+    docs = [punct_doc, latin1_doc, unicode_doc]
+    assert encoder.encode(docs) == _stock(backend, docs)
     punct_na = {ch for ch in punct_doc if ord(ch) >= 128}
+    latin1_na = {ch for ch in latin1_doc if ord(ch) >= 128}
     assert encoder._non_ascii_atom_hits.isdisjoint(punct_na)
-    assert {"Ü", "ß", "\u00a0", "\u0301"} <= encoder._non_ascii_atom_hits
+    assert {"Ü", "ß", "\u00a0", "é", "ï"} <= encoder._non_ascii_atom_hits
+    assert encoder._non_lat1_atom_hits.isdisjoint(latin1_na)
+    assert {"\u0301", "中", "文"} <= encoder._non_lat1_atom_hits
 
 
 def test_findall_completeness_guard_falls_back_to_split_when_pattern_has_gaps():
@@ -155,8 +169,25 @@ def test_findall_completeness_guard_falls_back_to_split_when_pattern_has_gaps():
     backend = _byte_level_bpe(gap_pattern)
     encoder = build_piece_encoder(backend)
     assert encoder is not None
-    samples = ["hello, world! 123 --- foo\nbar", "   ", "café! 42"]
+    assert encoder._is_total is False
+    samples = ["hello, world! 123 --- foo\nbar", "   ", "café! 42", "中文 99"]
     assert encoder.encode(samples) == _stock(backend, samples)
+
+
+def test_piece_encoder_matches_stock_when_ignore_merges_is_false():
+    backend = Tokenizer(models.BPE(ignore_merges=False))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(MISTRAL_PATTERN), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=700, special_tokens=ADDED, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    backend.train_from_iterator(CORPUS, trainer=trainer)
+    assert encode_ids(backend, TEXTS) == _stock(backend, TEXTS)
 
 
 if __name__ == "__main__":
