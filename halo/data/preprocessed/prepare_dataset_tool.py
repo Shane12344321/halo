@@ -3,6 +3,7 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -15,7 +16,7 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
@@ -89,6 +90,24 @@ def _use_threaded_local_parquet(config: PreprocessingConfig) -> bool:
     )
 
 
+def _use_local_tokenizers_backend(config: PreprocessingConfig) -> bool:
+    """Whether the local tokenizer declares exactly the stock fast backend this direct load reproduces; any custom,
+    model-specific, remote-code or missing declaration keeps AutoTokenizer's resolution."""
+    path = config.model_name_or_path
+    if not os.path.isdir(path) or not os.path.isfile(os.path.join(path, "tokenizer.json")):
+        return False
+    config_path = os.path.join(path, "tokenizer_config.json")
+    try:
+        with open(config_path, encoding="utf-8") as config_file:
+            tokenizer_config = json.load(config_file)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return "auto_map" not in tokenizer_config and tokenizer_config.get("tokenizer_class") in (
+        "TokenizersBackend",
+        "PreTrainedTokenizerFast",
+    )
+
+
 def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
     """Apply recorded pad/eos/bos/chat-template overrides, then guarantee a pad token; both load paths share it."""
     if config.pad_token:
@@ -106,7 +125,12 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    if _use_local_tokenizers_backend(config):
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
