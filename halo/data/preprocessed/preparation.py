@@ -205,7 +205,11 @@ def _resolve_whole_arrow_files(split_data: Dataset) -> list[str] | None:
         return None
     paths: list[str] = []
     for block in blocks:
-        if not isinstance(block, MemoryMappedTable) or block.replays or not os.path.isfile(block.path):
+        if (
+            not isinstance(block, MemoryMappedTable)
+            or any(op != "replace_schema_metadata" for op, _, _ in block.replays)
+            or not os.path.isfile(block.path)
+        ):
             return None
         paths.append(block.path)
     return paths or None

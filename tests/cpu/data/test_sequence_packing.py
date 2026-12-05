@@ -91,12 +91,14 @@ def test_pack_bfd_matches_trl_on_sliced_and_chunked_tables(overflow):
 
 @pytest.mark.parametrize("overflow", ["truncate", "split"])
 def test_pack_bfd_handles_empty_and_all_empty_tables(overflow):
+    expected_schema = pa.schema(
+        [pa.field("input_ids", pa.list_(pa.int32())), pa.field("seq_lengths", pa.list_(pa.int32()))]
+    )
     for rows in ([], [[], [], []]):
         table = pa.table({"input_ids": pa.array(rows, type=pa.list_(pa.int32()))})
-        expected = _pack_bfd(table, 16, on_seq_length_overflow=overflow)
         actual = pack_bfd(table, 16, on_seq_length_overflow=overflow)
-        assert actual.equals(expected)
-        assert actual.schema == expected.schema
+        assert actual.num_rows == 0
+        assert actual.schema == expected_schema
 
 
 @pytest.mark.parametrize("overflow", ["truncate", "split"])
@@ -226,8 +228,12 @@ def test_try_link_split_falls_back_on_exdev_and_reraises_enospc(tmp_path, monkey
     Dataset.from_dict({"input_ids": [[1, 2], [3, 4]]}).save_to_disk(str(src_dir))
     loaded = load_from_disk(str(src_dir))
 
-    # Sliced view must refuse hardlinking (it carries _indices).
+    # Sliced and column-dropped views must refuse hardlinking (they carry _indices or non-metadata replays).
     assert _try_link_split_to_disk(loaded.select([0]), str(tmp_path / "sliced")) is False
+    two_col_dir = tmp_path / "two_col"
+    Dataset.from_dict({"input_ids": [[1, 2]], "extra": [[9]]}).save_to_disk(str(two_col_dir))
+    dropped = load_from_disk(str(two_col_dir)).remove_columns(["extra"])
+    assert _try_link_split_to_disk(dropped, str(tmp_path / "dropped")) is False
 
     # Cross-device link falls back cleanly and leaves no stray files.
     monkeypatch.setattr(os, "link", lambda _s, _d: (_ for _ in ()).throw(OSError(errno.EXDEV, "cross-device")))
