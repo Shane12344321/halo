@@ -5,8 +5,10 @@ import hashlib
 import multiprocessing
 import os
 import pickle
+import threading
 import uuid
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -113,12 +115,21 @@ def _load_local_parquet(path: str) -> DatasetDict:
     return DatasetDict({"train": train})
 
 
+def _load_local_parquet_in_memory(path: str, table: pa.Table) -> DatasetDict:
+    """The same local-Parquet ``train`` split as :func:`_load_local_parquet`, backed by an already decoded table."""
+    key, _target = _local_parquet_copy(path)
+    train = Dataset(
+        table, info=DatasetInfo(features=Features.from_arrow_schema(table.schema)), split=Split.TRAIN, fingerprint=key
+    )
+    return DatasetDict({"train": train})
+
+
 @contextlib.contextmanager
 def local_parquet_copy_in_child(source: str) -> Iterator[None]:
     """While the block runs, a forked child writes a local Parquet ``source``'s Arrow copy, which
     :func:`load_dataset_from_source` then maps without writing it again; any other source runs the block alone. The
-    child has its own GIL, so it overlaps the block's Python work, which threads here do not. A failed copy raises on
-    exit; a raising block kills the child and removes its partial file. Single-process callers only."""
+    child has its own GIL, so it overlaps the block's Python work, which the copy's batch-loop threads do not. A
+    failed copy raises on exit; a raising block kills the child and removes its partial file. Single-process callers only."""
     source_type, _bucket, path = parse_dataset_source(source)
     if source_type != "local" or data_file_builder(path) != "parquet" or not os.path.isfile(path):
         yield
@@ -148,7 +159,55 @@ def local_parquet_copy_in_child(source: str) -> Iterator[None]:
         )
 
 
-def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
+@dataclass
+class _ThreadedLocalParquetRead:
+    table: pa.Table | None = None
+    error: BaseException | None = None
+
+
+def _has_string_field(schema: pa.Schema, name: str) -> bool:
+    if name not in schema.names:
+        return False
+    field_type = schema.field(name).type
+    return pa.types.is_string(field_type) or pa.types.is_large_string(field_type)
+
+
+@contextlib.contextmanager
+def local_parquet_table_in_thread(source: str, text_field: str) -> Iterator[_ThreadedLocalParquetRead]:
+    """Decode a local Parquet file to memory while the block runs when its text column can take the fused raw-text
+    pack. PyArrow's decoder releases the GIL, so the read overlaps the tokenizer load; forked pack workers then inherit
+    the immutable table copy-on-write and no temporary Arrow file is written. Ineligible inputs keep the copy-child
+    path, and a read failure raises on exit."""
+    read = _ThreadedLocalParquetRead()
+    source_type, _bucket, path = parse_dataset_source(source)
+    eligible = source_type == "local" and data_file_builder(path) == "parquet" and os.path.isfile(path)
+    if eligible:
+        try:
+            eligible = _has_string_field(pq.read_schema(path), text_field)
+        except Exception:
+            eligible = False
+    if not eligible:
+        with local_parquet_copy_in_child(source):
+            yield read
+        return
+
+    def read_table() -> None:
+        try:
+            read.table = pq.read_table(path)
+        except BaseException as exc:
+            read.error = exc
+
+    thread = threading.Thread(target=read_table, name="parquet-read", daemon=True)
+    thread.start()
+    try:
+        yield read
+    finally:
+        thread.join()
+    if read.error is not None:
+        raise read.error
+
+
+def load_dataset_from_source(path: str, *, local_parquet_table: pa.Table | None = None) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -181,6 +240,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder == "parquet":
+                if local_parquet_table is not None:
+                    return _load_local_parquet_in_memory(key, local_parquet_table)
                 return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)

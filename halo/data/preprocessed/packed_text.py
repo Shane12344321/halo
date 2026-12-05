@@ -1,6 +1,7 @@
 """Packing raw strings whose appended EOS makes row validity known before tokenization."""
 
 import functools
+import sys
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -26,6 +27,7 @@ def _is_mapped_source(dataset: Dataset) -> bool:
 
 def supports_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
     """With EOS, every nonempty string yields at least one id, even when the tokenizer normalizes it to nothing."""
+    workers = resolve_map_num_proc(config.num_proc)
     return (
         config.pack_sequences
         and config.mode == "text"
@@ -35,8 +37,9 @@ def supports_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config:
         and dataset.format["type"] is None
         and (config.text_field in dataset.format["columns"] or dataset.format["output_all_columns"])
         and dataset.features.get(config.text_field) in (Value("string"), Value("large_string"))
-        # A pack worker reopens its source by path. An in-memory corpus would be pickled whole to every worker.
-        and (resolve_map_num_proc(config.num_proc) == 1 or _is_mapped_source(dataset))
+        # Linux pack workers fork after the table is built and inherit it copy-on-write. Elsewhere datasets.map
+        # would pickle an in-memory corpus whole to every worker, so multiprocess packing needs a mapped source.
+        and (workers == 1 or _is_mapped_source(dataset) or sys.platform == "linux")
     )
 
 

@@ -9,6 +9,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 
+import pyarrow as pa
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
@@ -19,11 +20,21 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    dataset_num_proc_override,
+    ensure_cache_dir,
+    resolve_map_num_proc,
+    scratch_dataset_maps,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
-from halo.data.sources.loading import load_dataset_from_source, local_parquet_copy_in_child, split_train_test
+from halo.data.sources.loading import (
+    load_dataset_from_source,
+    local_parquet_copy_in_child,
+    local_parquet_table_in_thread,
+    split_train_test,
+)
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -64,6 +75,18 @@ def bake_num_proc() -> int:
     the training default's share and cap would idle most of a large one."""
     override = dataset_num_proc_override()
     return override if override is not None else max(1, available_cpu_count() - _BAKE_RESERVED_CPUS)
+
+
+def _use_threaded_local_parquet(config: PreprocessingConfig) -> bool:
+    """Whether a local input can take the in-memory fused raw-text path without being pickled to pack workers."""
+    workers = resolve_map_num_proc(config.num_proc)
+    return (
+        not config.is_vlm
+        and config.mode == "text"
+        and config.pack_sequences
+        and config.append_eos
+        and (workers == 1 or sys.platform == "linux")
+    )
 
 
 def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
@@ -107,11 +130,11 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
+def load_input_dataset(args: PrepareDatasetArguments, *, local_parquet_table: pa.Table | None = None) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = load_dataset_from_source(args.input, local_parquet_table=local_parquet_table)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -344,9 +367,17 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        with local_parquet_copy_in_child(args.input):
+        if _use_threaded_local_parquet(config):
+            input_warmup = local_parquet_table_in_thread(args.input, config.text_field)
+        else:
+            input_warmup = local_parquet_copy_in_child(args.input)
+        with input_warmup as parquet_read:
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        preloaded_table = getattr(parquet_read, "table", None)
+        if preloaded_table is None:
+            dataset = load_input_dataset(args)
+        else:
+            dataset = load_input_dataset(args, local_parquet_table=preloaded_table)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

@@ -1,5 +1,6 @@
 """An EOS-terminated text bake groups accepted documents in logical order, independent of the worker split."""
 
+import sys
 from itertools import groupby
 
 import pyarrow as pa
@@ -7,6 +8,7 @@ import pytest
 from datasets import Dataset, load_from_disk
 from trl.data_utils import pack_dataset
 
+from halo.data.pipeline import coordinated_map
 from halo.data.pipeline.text_rows import encode_text_document
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.packed_text import _encode_documents
@@ -50,6 +52,33 @@ def test_packed_text_matches_accepted_documents_across_worker_boundaries(tmp_pat
     else:
         lengths = list(reference["seq_lengths"])
     assert list(packed["seq_lengths"]) == lengths
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the copy-on-write pack pool is Linux-only")
+def test_an_in_memory_text_pack_uses_the_fork_pool(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    used = []
+    real_pack_in_fork_pool = coordinated_map._pack_in_fork_pool
+
+    def recording_pack_in_fork_pool(*args, **kwargs):
+        used.append(True)
+        return real_pack_in_fork_pool(*args, **kwargs)
+
+    monkeypatch.setattr(coordinated_map, "_pack_in_fork_pool", recording_pack_in_fork_pool)
+    tokenizer = word_level_tokenizer(["one", "two"])
+    texts = ["one two one", "two one"] * 600
+    config = PreprocessingConfig(
+        model_name_or_path="word-level", mode="text", pack_sequences=True, max_length=8, num_proc=2
+    )
+
+    packed = preprocess_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)["train"]
+
+    ids = {"one": 2, "two": 3}
+    documents = [[ids[word] for word in text.split()] + [tokenizer.eos_token_id] for text in texts]
+    reference = pack_dataset(Dataset.from_dict({"input_ids": documents}), 8, "bfd", map_kwargs={"keep_in_memory": True})
+    assert used == [True]
+    assert list(packed["input_ids"]) == list(reference["input_ids"])
+    assert list(packed["seq_lengths"]) == list(reference["seq_lengths"])
 
 
 def test_all_empty_strings_refuse_the_split(tmp_path, monkeypatch):

@@ -10,12 +10,17 @@ import traceback
 import pytest
 from datasets import ClassLabel, Dataset, Features, List, Value, load_dataset
 from datasets.exceptions import DatasetGenerationError
-from datasets.table import MemoryMappedTable
+from datasets.table import InMemoryTable, MemoryMappedTable
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.packed_text import supports_text_pack
 from halo.data.sources import loading
-from halo.data.sources.loading import load_dataset_from_source, load_datasets, local_parquet_copy_in_child
+from halo.data.sources.loading import (
+    load_dataset_from_source,
+    load_datasets,
+    local_parquet_copy_in_child,
+    local_parquet_table_in_thread,
+)
 from halo.data.sources.paths import parse_dataset_source
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -112,8 +117,54 @@ def test_a_parquet_file_loads_the_rows_and_features_the_builder_reads(tmp_path, 
     assert train.cache_files[0]["filename"].startswith(str(tmp_path / "cache"))
 
 
+def test_a_threaded_parquet_read_loads_the_same_rows_without_an_arrow_copy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "samples.parquet"
+    _write_typed_parquet(path, 2500)
+
+    with local_parquet_table_in_thread(str(path), "text") as read:
+        pass
+    assert read.error is None and read.table is not None
+    train = load_dataset_from_source(str(path), local_parquet_table=read.table)["train"]
+    reference = load_dataset("parquet", data_files=str(path), cache_dir=str(tmp_path / "reference"))["train"]
+
+    assert train.features == reference.features
+    assert train.data.table.equals(reference.data.table)
+    assert isinstance(train.data, InMemoryTable)
+    assert train.cache_files == []
+    assert train._fingerprint == loading._local_parquet_copy(str(path))[0]
+    cache = tmp_path / "cache"
+    copies = list(cache.glob("parquet-*.arrow")) if cache.exists() else []
+    assert copies == []
+
+
+def test_a_threaded_read_of_a_nonstring_text_column_keeps_the_copy_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "samples.parquet"
+    Dataset.from_dict({"text": [1, 2, 3]}).to_parquet(str(path))
+
+    with local_parquet_table_in_thread(str(path), "text") as read:
+        pass
+
+    assert read.table is None
+    assert list((tmp_path / "cache").glob("parquet-*.arrow"))
+
+
+def test_a_failed_threaded_parquet_read_raises_on_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "samples.parquet"
+    _write_typed_parquet(path, 10)
+
+    def failing_read(*args, **kwargs):
+        raise ValueError("decode failed")
+
+    monkeypatch.setattr(loading.pq, "read_table", failing_read)
+    with pytest.raises(ValueError, match="decode failed"), local_parquet_table_in_thread(str(path), "text"):
+        pass
+
+
 def test_a_loaded_parquet_split_takes_the_fused_text_pack_at_several_workers(tmp_path, monkeypatch):
-    """The fused pack reopens its source by path in each worker; an in-memory table would send it the unfused path."""
+    """A memory-mapped local Parquet input remains eligible for multiprocess fused packing."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     path = tmp_path / "samples.parquet"
     _write_typed_parquet(path, 50)
