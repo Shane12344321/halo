@@ -8,7 +8,10 @@ import itertools
 import json
 import logging
 import re
+import struct
 
+import numpy as np
+import pyarrow as pa
 import regex
 from tokenizers import Regex, Tokenizer, models, pre_tokenizers
 
@@ -16,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 # Pieces one process caches; past it a miss still encodes through the model, uncached, so memory stays bounded.
 _MAX_CACHED_PIECES = 1 << 20
+_INT32_MAX = (1 << 31) - 1
+_PACK_INT32 = struct.Struct("<i").pack
 
 # Extracts only non-ASCII characters in C so non-ASCII documents avoid boxing every ASCII character into a set.
 _NON_ASCII_CHARS = re.compile(r"[^\x00-\x7f]").findall
@@ -297,6 +302,37 @@ class _PieceIds(dict):
         return ids
 
 
+class _PieceInt32Bytes(dict):
+    """Piece to packed little-endian ``int32`` bytes, enabling zero-copy Arrow buffer assembly via ``b"".join``."""
+
+    def __init__(self, model: models.Model, byte_chars: dict[int, str], *, ignore_merges: bool = False) -> None:
+        super().__init__()
+        self._model = model
+        self._byte_chars = byte_chars
+        self._token_to_id = model.token_to_id if ignore_merges else None
+
+    def __missing__(self, piece: str) -> bytes:
+        if not piece:
+            return b""
+        byte_level = (
+            piece.translate(self._byte_chars)
+            if piece.isascii()
+            else piece.encode().decode("latin-1").translate(self._byte_chars)
+        )
+        if self._token_to_id is not None:
+            token_id = self._token_to_id(byte_level)
+            if token_id is not None:
+                packed = _PACK_INT32(token_id)
+                if len(self) < _MAX_CACHED_PIECES:
+                    self[piece] = packed
+                return packed
+        ids = [token.id for token in self._model.tokenize(byte_level)]
+        packed = struct.pack(f"<{len(ids)}i", *ids) if ids else b""
+        if len(self) < _MAX_CACHED_PIECES:
+            self[piece] = packed
+        return packed
+
+
 class PieceEncoder:
     """``encode_batch_fast``'s ids for one backend, a document at a time through its pieces."""
 
@@ -316,6 +352,7 @@ class PieceEncoder:
         self._positive_atoms = [regex.compile(atom) for atom in positive_atoms]
         ignore_merges = bool(getattr(backend.model, "ignore_merges", False))
         self._piece_ids = _PieceIds(backend.model, byte_chars, ignore_merges=ignore_merges)
+        self._piece_bytes = _PieceInt32Bytes(backend.model, byte_chars, ignore_merges=ignore_merges)
         added = [token.content for token in backend.get_added_tokens_decoder().values() if token.content]
         self._added_firsts = tuple(sorted({word[0] for word in added}))
         self._added = re.compile(_trie_pattern(added)) if added else None
@@ -395,6 +432,93 @@ class PieceEncoder:
                 ids[index] = encoding.ids
         return ids
 
+    def encode_arrow_int32(self, texts: list[str], eos_id: int) -> pa.Table:
+        """Encode ``texts`` with appended ``eos_id`` directly into a zero-copy ``list<item: int32>`` Arrow table."""
+        n_rows = len(texts)
+        chunks: list[bytes | None] = [None] * n_rows
+        stock: list[int] = []
+        piece_get = self._piece_bytes.__getitem__
+        join_bytes = b"".join
+        eos_bytes = _PACK_INT32(eos_id)
+        added_firsts = self._added_firsts
+        n_firsts = len(added_firsts)
+        c0 = added_firsts[0] if n_firsts >= 1 else ""
+        c1 = added_firsts[1] if n_firsts >= 2 else ""
+        added_search = self._added.search if self._added is not None else None
+        ascii_findall = self._ascii_findall
+        ascii_split = self._ascii_split
+        lat1_findall = self._lat1_findall
+        lat1_split = self._lat1_split
+        uni_findall = self._uni_findall
+        uni_split = self._uni_split
+        is_total = self._is_total
+        non_ascii_atom_hits = self._non_ascii_atom_hits
+        non_lat1_atom_hits = self._non_lat1_atom_hits
+        non_ascii_chars = _NON_ASCII_CHARS
+
+        for index, text in enumerate(texts):
+            if added_search is not None:
+                if n_firsts == 2:
+                    has_first = c0 in text or c1 in text
+                elif n_firsts == 1:
+                    has_first = c0 in text
+                else:
+                    has_first = any(ch in text for ch in added_firsts)
+                if has_first and added_search(text) is not None:
+                    stock.append(index)
+                    continue
+
+            if text.isascii():
+                if ascii_findall is not None:
+                    pieces = ascii_findall(text)
+                    if not is_total and sum(map(len, pieces)) != len(text):
+                        assert ascii_split is not None
+                        pieces = ascii_split(text)
+                else:
+                    pieces = uni_findall(text)
+                    if not is_total and sum(map(len, pieces)) != len(text):
+                        pieces = uni_split(text)
+            else:
+                na_chars = set(non_ascii_chars(text))
+                if not self.classes_alike(na_chars):
+                    stock.append(index)
+                    continue
+                if ascii_findall is not None and non_ascii_atom_hits.isdisjoint(na_chars):
+                    pieces = ascii_findall(text)
+                    if not is_total and sum(map(len, pieces)) != len(text):
+                        assert ascii_split is not None
+                        pieces = ascii_split(text)
+                elif lat1_findall is not None and non_lat1_atom_hits.isdisjoint(na_chars):
+                    pieces = lat1_findall(text)
+                    if not is_total and sum(map(len, pieces)) != len(text):
+                        assert lat1_split is not None
+                        pieces = lat1_split(text)
+                else:
+                    pieces = uni_findall(text)
+                    if not is_total and sum(map(len, pieces)) != len(text):
+                        pieces = uni_split(text)
+            chunks[index] = join_bytes(map(piece_get, pieces)) + eos_bytes
+
+        if stock:
+            encodings = self._backend.encode_batch_fast([texts[index] for index in stock], add_special_tokens=False)
+            for index, encoding in zip(stock, encodings, strict=True):
+                row_ids = encoding.ids
+                chunks[index] = (struct.pack(f"<{len(row_ids)}i", *row_ids) if row_ids else b"") + eos_bytes
+
+        offsets = np.empty(n_rows + 1, dtype=np.int32)
+        offsets[0] = 0
+        if n_rows:
+            lengths = np.fromiter((len(chunk) >> 2 for chunk in chunks), dtype=np.int32, count=n_rows)
+            np.cumsum(lengths, out=offsets[1:])
+            flat_bytes = join_bytes(chunks)
+            total_tokens = int(offsets[-1])
+        else:
+            flat_bytes = b""
+            total_tokens = 0
+        values = pa.Array.from_buffers(pa.int32(), total_tokens, [None, pa.py_buffer(flat_bytes)])
+        list_array = pa.ListArray.from_arrays(pa.array(offsets, type=pa.int32()), values)
+        return pa.Table.from_arrays([list_array], names=["input_ids"])
+
     def classes_alike(self, chars: set[str]) -> bool:
         """Whether every atom classes each of ``chars`` alike in ``tokenizers``' engine and in ``regex``; the verdict
         is kept per character."""
@@ -472,3 +596,19 @@ def encode_ids(backend: Tokenizer, texts: list[str]) -> list[list[int]]:
     if encoder is None or backend.padding or backend.truncation or backend.encode_special_tokens:
         return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
     return encoder.encode(texts)
+
+
+def encode_arrow_int32(backend: Tokenizer, texts: list[str], eos_id: int) -> pa.Table | None:
+    """Zero-copy ``input_ids`` ``list<item: int32>`` Arrow table with ``eos_id`` appended, or ``None`` when the
+    backend is ineligible or ids exceed signed ``int32``."""
+    encoder = prepare_piece_encoder(backend)
+    if (
+        encoder is None
+        or backend.padding
+        or backend.truncation
+        or backend.encode_special_tokens
+        or not 0 <= eos_id <= _INT32_MAX
+        or backend.get_vocab_size() > _INT32_MAX
+    ):
+        return None
+    return encoder.encode_arrow_int32(texts, eos_id)

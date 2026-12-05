@@ -1,15 +1,18 @@
 """The piece encoder returns ``encode_batch_fast``'s ids for a byte-level BPE tokenizer, and leaves every document or
 tokenizer it cannot reproduce exactly to it."""
 
+import pyarrow as pa
 import pytest
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
 from halo.data.pipeline import piece_encoder
 from halo.data.pipeline.piece_encoder import (
+    _INT32_MAX,
     _compile_ascii_pattern,
     _compile_latin1_pattern,
     _pattern_atoms,
     build_piece_encoder,
+    encode_arrow_int32,
     encode_ids,
 )
 
@@ -188,6 +191,21 @@ def test_piece_encoder_matches_stock_when_ignore_merges_is_false():
     )
     backend.train_from_iterator(CORPUS, trainer=trainer)
     assert encode_ids(backend, TEXTS) == _stock(backend, TEXTS)
+    table = encode_arrow_int32(backend, TEXTS, eos_id=2)
+    assert table is not None
+    assert table["input_ids"].to_pylist() == [row + [2] for row in _stock(backend, TEXTS)]
+
+
+@pytest.mark.parametrize("pattern", [MISTRAL_PATTERN, QWEN_PATTERN], ids=["mistral", "qwen"])
+def test_encode_arrow_int32_matches_stock_with_eos_and_guards_bounds(pattern):
+    backend = _byte_level_bpe(pattern)
+    table = encode_arrow_int32(backend, TEXTS, eos_id=2)
+    assert table is not None
+    assert table.schema == pa.schema([pa.field("input_ids", pa.list_(pa.int32()))])
+    assert table["input_ids"].to_pylist() == [row + [2] for row in _stock(backend, TEXTS)]
+    empty = encode_arrow_int32(backend, [], eos_id=2)
+    assert empty is not None and empty.num_rows == 0
+    assert encode_arrow_int32(backend, TEXTS, eos_id=_INT32_MAX + 1) is None
 
 
 if __name__ == "__main__":
