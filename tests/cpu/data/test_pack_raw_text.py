@@ -83,9 +83,12 @@ def test_an_in_memory_text_pack_uses_the_fork_pool(tmp_path, monkeypatch):
     assert list(packed["seq_lengths"]) == list(reference["seq_lengths"])
 
 
-def test_an_in_memory_pack_cache_identity_follows_the_source_fingerprint(monkeypatch):
-    """``select_columns`` clears HF's fingerprint; without the source key two same-length in-memory corpora would both
-    key a coordinated pack as ``nofp`` and could reuse each other's rows."""
+def test_a_reordered_mapped_pack_cache_identity_follows_the_selection(tmp_path, monkeypatch):
+    """Two same-length selections of one mapped file share its cache path; the source fingerprint is what keeps their
+    coordinated pack outputs from keying alike."""
+    source = tmp_path / "raw"
+    Dataset.from_dict({"text": ["one", "two", "one two"]}).save_to_disk(source)
+    base = load_from_disk(str(source), keep_in_memory=False)
     identities = []
 
     def capture_pack(rows, *args, **kwargs):
@@ -96,11 +99,10 @@ def test_an_in_memory_pack_cache_identity_follows_the_source_fingerprint(monkeyp
     tokenizer = word_level_tokenizer(["one", "two"])
     config = PreprocessingConfig(model_name_or_path="word-level", mode="text", pack_sequences=True, num_proc=1)
 
-    pack_text_dataset(Dataset.from_dict({"text": ["one"]}), tokenizer, config, "train")
-    pack_text_dataset(Dataset.from_dict({"text": ["two"]}), tokenizer, config, "train")
+    for order in ([0, 2], [2, 0]):
+        pack_text_dataset(base.select(order, keep_in_memory=True), tokenizer, config, "train")
 
     assert identities[0] != identities[1]
-    assert "nofp" not in identities
 
 
 def test_all_empty_strings_refuse_the_split(tmp_path, monkeypatch):
