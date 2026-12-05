@@ -1,0 +1,135 @@
+"""The piece encoder returns ``encode_batch_fast``'s ids for a byte-level BPE tokenizer, and leaves every document or
+tokenizer it cannot reproduce exactly to it."""
+
+import pytest
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+
+from halo.data.pipeline import piece_encoder
+from halo.data.pipeline.piece_encoder import _pattern_atoms, build_piece_encoder, encode_ids
+
+# Mistral Small 4's split pattern.
+MISTRAL_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?"
+    r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+QWEN_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+ADDED = ["<s>", "</s>", "[INST]", "[/INST]"]
+# Code points Unicode assigned or reclassified lately, where the two regex engines' tables can differ.
+RECENT = "\u0295\u088f\u0c5c\u1acf\U00016ea0\U00016ebb\U00011de0"
+# Trained inside words, so a split that cuts at them differently changes the merges and the ids.
+RECENT_WORDS = " ".join(f"ab{char}cd" for char in RECENT)
+CORPUS = [
+    RECENT_WORDS,
+    "The tokenizer splits text into pieces, then merges bytes.",
+    "Über 2026 Straßen führen nach Köln; naïve café owners agree.",
+    "中文分词和日本語のテキスト、한국어 문장도 있습니다。",
+    "Здравствуйте, мир! مرحبا بالعالم שלום עולם",
+    "Emoji 😀🎉👍🏽 and symbols ©®™ ±×÷ … “quotes”",
+    "def encode(texts):\n    return [t.ids for t in texts]\r\n",
+] * 20
+TEXTS = [
+    "",
+    " ",
+    "\n\n\n",
+    "  leading and trailing  ",
+    "CamelCase wordsAND MORE caps'S it'll",
+    "numbers 1234567 and 3.14159",
+    "a\r\nb\rc\n\td",
+    "tabs\t\tand\u00a0nbsp\u2009thin\u3000ideographic",
+    "e\u0301cole combining\u0300 marks",
+    "controls \x00\x1c\x1f\x85\ufeff\u200b",
+    "an added token [INST] mid-text and </s> at the end",
+    "a near miss [INS and <s",
+    f"recent code points {RECENT} inside words {RECENT_WORDS}",
+    *CORPUS[:6],
+    " ".join(CORPUS[:6]) * 3,
+]
+
+
+def _byte_level_bpe(pattern: str = MISTRAL_PATTERN) -> Tokenizer:
+    tokenizer = Tokenizer(models.BPE(ignore_merges=True))
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(pattern), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=700, special_tokens=ADDED, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    tokenizer.train_from_iterator(CORPUS, trainer=trainer)
+    return tokenizer
+
+
+def _stock(backend: Tokenizer, texts: list[str]) -> list[list[int]]:
+    return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+
+@pytest.mark.parametrize("pattern", [MISTRAL_PATTERN, QWEN_PATTERN], ids=["mistral", "qwen"])
+def test_piece_ids_match_encode_batch_fast(pattern):
+    """Added tokens and recently assigned code points included: each needs its guard to come out the same."""
+    backend = _byte_level_bpe(pattern)
+    assert build_piece_encoder(backend) is not None
+    assert encode_ids(backend, TEXTS) == _stock(backend, TEXTS)
+
+
+def test_special_token_splitting_and_a_full_cache_keep_the_ids(monkeypatch):
+    backend = _byte_level_bpe()
+    monkeypatch.setattr(piece_encoder, "_MAX_CACHED_PIECES", 3)
+    assert encode_ids(backend, TEXTS) == _stock(backend, TEXTS)
+    assert len(piece_encoder._encoders[id(backend)][1]._piece_ids) == 3
+    backend.encode_special_tokens = True
+    assert encode_ids(backend, TEXTS) == _stock(backend, TEXTS)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda tokenizer: setattr(tokenizer, "normalizer", normalizers.NFC()),
+        lambda tokenizer: setattr(tokenizer, "pre_tokenizer", pre_tokenizers.ByteLevel(add_prefix_space=False)),
+        lambda tokenizer: setattr(tokenizer, "pre_tokenizer", pre_tokenizers.Whitespace()),
+        lambda tokenizer: setattr(tokenizer.model, "dropout", 0.5),
+    ],
+    ids=["normalizer", "byte-level-regex", "whitespace", "dropout"],
+)
+def test_a_pipeline_the_split_cannot_reproduce_gets_no_encoder(change):
+    backend = _byte_level_bpe()
+    change(backend)
+    assert build_piece_encoder(backend) is None
+
+
+def test_the_pattern_check_names_each_class_and_refuses_what_it_cannot_compare():
+    assert _pattern_atoms(MISTRAL_PATTERN) == [
+        r"\S",
+        r"\p{Ll}",
+        r"\p{Lm}",
+        r"\p{Lo}",
+        r"\p{Lt}",
+        r"\p{Lu}",
+        r"\p{L}",
+        r"\p{M}",
+        r"\p{N}",
+        r"\s",
+    ]
+    assert {"(?i:s)", "(?i:t)", "(?i:r)", "(?i:e)", "(?i:v)", "(?i:m)", "(?i:l)", "(?i:d)"} <= set(
+        _pattern_atoms(QWEN_PATTERN)
+    )
+    for refused in (
+        r"\b\w+",
+        r"(\w+)",
+        r"a.b",
+        r"^\s+",
+        r"[a&&b]",
+        r"[[:alpha:]]",
+        r"(?i:[a-z])",
+        r"(?i:\p{L})",
+        "(?:a",
+    ):
+        assert _pattern_atoms(refused) is None, refused
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

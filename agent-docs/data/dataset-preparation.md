@@ -269,6 +269,14 @@ For a packed raw-text bake that appends EOS, each nonempty string contributes a 
 column the bake skips null and empty strings. The workers encode and pack whole batches of accepted documents
 without writing unpacked tokens or attention masks to disk. Multiple workers need a memory-mapped source for
 this path. Other bakes write intermediate datasets at the tokenize, filter, label and pack steps.
+
+With a byte-level BPE tokenizer (no normalizer, an isolating `Split` regex then `ByteLevel`), such as Mistral's, a
+worker splits each document on the tokenizer's own pattern with Python `regex` and takes each piece's ids from a
+per-process cache that the tokenizer's model fills (`halo/data/pipeline/piece_encoder.py`). This skips the offset
+bookkeeping of `tokenizers` and returns the same ids. A document holding an added token's text, or a character the
+two regex engines class differently (their Unicode tables differ), encodes through `encode_batch_fast`, as does every
+other tokenizer. On 10,000 FineWeb-Edu rows with Mistral Small 4's tokenizer, one CPU encoded them in 7.9 s instead
+of 18.1 s.
 The scratch directory under `HF_DATASETS_CACHE` holds these intermediates until the bake ends; an S3 or Hub output
 also needs space for the baked dataset. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
