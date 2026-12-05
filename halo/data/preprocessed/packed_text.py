@@ -1,0 +1,75 @@
+"""Packing raw strings whose appended EOS makes row validity known before tokenization."""
+
+import functools
+
+import pyarrow as pa
+import pyarrow.compute as pc
+from datasets import Dataset, Value
+from datasets.table import ConcatenationTable, MemoryMappedTable
+from transformers import PreTrainedTokenizer
+
+from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.pipeline.text_rows import encode_text_document
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
+from halo.runtime.ranks import is_multi_rank_run
+
+
+def _is_mapped_source(dataset: Dataset) -> bool:
+    table = dataset.data
+    if isinstance(table, ConcatenationTable):
+        return all(isinstance(block, MemoryMappedTable) for row in table.blocks for block in row)
+    return isinstance(table, MemoryMappedTable)
+
+
+def supports_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
+    """With EOS, every nonempty string yields at least one id, even when the tokenizer normalizes it to nothing."""
+    return (
+        config.pack_sequences
+        and config.mode == "text"
+        and config.append_eos
+        and tokenizer.eos_token_id is not None
+        and not is_multi_rank_run()
+        and dataset.format["type"] is None
+        and (config.text_field in dataset.format["columns"] or dataset.format["output_all_columns"])
+        and dataset.features.get(config.text_field) in (Value("string"), Value("large_string"))
+        # A pack worker reopens its source by path. An in-memory corpus would be pickled whole to every worker.
+        and (resolve_map_num_proc(config.num_proc) == 1 or _is_mapped_source(dataset))
+    )
+
+
+def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: int, text_field: str) -> pa.Table:
+    ids = [encode_text_document(text, tokenizer, eos_id, None) for text in batch[text_field].to_pylist()]
+    return Dataset.from_dict({"input_ids": ids}).data.table
+
+
+def pack_text_dataset(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split: str
+) -> Dataset:
+    """Pack accepted documents in logical row order, with each worker encoding its own complete pack batches."""
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    rows = dataset.select_columns(config.text_field)
+    valid = pc.greater(pc.binary_length(rows.data.column(config.text_field)), 0)
+    if rows._indices is not None:
+        valid = pc.take(valid, rows._indices.column(0))
+    accepted = pc.indices_nonzero(valid)
+    if len(accepted) != len(rows):
+        if not len(accepted):
+            raise ValueError(
+                f"Every example in the '{split}' split was dropped during tokenization: "
+                f"{config.text_field!r} contains no nonempty text. Check text_field and the source rows."
+            )
+        rows = rows.select(accepted.to_numpy(), keep_in_memory=True)
+    report_rejected_rows(len(dataset), len(rows), f"tokenization of '{split}'")
+    encode = functools.partial(
+        _encode_documents, tokenizer=tokenizer, eos_id=tokenizer.eos_token_id, text_field=config.text_field
+    )
+    return coordinated_pack(
+        rows,
+        config.max_length,
+        config.packing_strategy,
+        split,
+        resolve_map_num_proc(config.num_proc),
+        encode_batch=encode,
+    )

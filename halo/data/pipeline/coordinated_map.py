@@ -485,11 +485,14 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
+def _pack_batches(
+    batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str, encode_batch: Callable | None
+) -> pa.Table:
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    batches = (rows[start : start + _PACK_BATCH_ROWS] for start in starts)
+    return pa.concat_tables([packer(encode_batch(batch) if encode_batch else batch, seq_length) for batch in batches])
 
 
 def coordinated_pack(
@@ -498,22 +501,39 @@ def coordinated_pack(
     strategy: str = "bfd",
     split: str = "train",
     num_proc: int = DATASET_NUM_PROC,
+    *,
+    encode_batch: Callable[[pa.Table], pa.Table] | None = None,
 ) -> Dataset:
     """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse. Workers pack whole
     batches, so rows match TRL's single-process pack at any worker count. The packed rows carry no ``attention_mask``:
-    the packing collator builds its own and drops it."""
+    the packing collator builds its own and drops it. ``encode_batch`` tokenizes a batch of already accepted documents
+    in its pack worker, without caching the unpacked tokens."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
-    documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
-    cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    if encode_batch is None:
+        documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
+        cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    else:
+        documents = dataset
+        cache_file_name = map_cache_file_name(
+            "encode_pack",
+            encode_batch,
+            documents,
+            split,
+            {"strategy": cache_strategy, "seq_length": seq_length, "selection": documents._fingerprint},
+        )
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
+        _pack_batches,
+        rows=documents.with_format("arrow"),
+        seq_length=seq_length,
+        strategy=strategy,
+        encode_batch=encode_batch,
     )
     if _maps_in_workers(num_proc):
         pack = _PickledOnceCallable(pack, None, cache_file_name)
@@ -528,6 +548,8 @@ def coordinated_pack(
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
+    if encode_batch is not None:
+        return packed.with_format(None)
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
