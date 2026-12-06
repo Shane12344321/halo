@@ -103,3 +103,7 @@ def test_tiny_muse_glimmer_model_parity_and_idempotency():
                 torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=1e-4, rtol=1e-4, msg=f"grad mismatch on {name}")
     finally:
         _restore_upstream_norms()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
