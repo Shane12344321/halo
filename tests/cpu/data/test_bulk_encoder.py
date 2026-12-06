@@ -203,7 +203,7 @@ def test_prepare_bulk_encoder_rebuilds_after_add_tokens():
     tok = _bpe_fast_tokenizer()
     sample = pa.array(["hello <NEW_TOK> world"], type=pa.string())
     enc1 = prepare_bulk_encoder(tok)
-    assert enc1 is not None
+    assert enc1 is not None and prepare_bulk_encoder(tok) is enc1
     assert enc1.encode_arrow(sample, parallel=False).to_pylist() == _stock_ids(tok, ["hello <NEW_TOK> world"])
 
     tok.add_special_tokens({"additional_special_tokens": ["<NEW_TOK>"]})

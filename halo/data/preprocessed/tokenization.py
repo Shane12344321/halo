@@ -230,11 +230,11 @@ def _bake_labels(
     )
 
 
-def _supports_bulk_text_tokenization(
-    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig
-) -> bool:
-    """Whether ``dataset`` qualifies for in-process zero-copy bulk text tokenization."""
-    return (
+def _tokenize_text_bulk(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset | None:
+    """In-process zero-copy bulk text tokenization with ``int8`` ``attention_mask``, or ``None`` when ineligible."""
+    eligible = (
         config.mode == "text"
         and not config.is_vlm
         and not config.train_on_completions_only
@@ -250,15 +250,12 @@ def _supports_bulk_text_tokenization(
         and dataset.features.get(config.text_field) in (Value("string"), Value("large_string"))
         and is_stock_fast_tokenizer(tokenizer)
     )
-
-
-def _tokenize_text_bulk(
-    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
-) -> Dataset | None:
-    """Bulk-tokenize raw text in-process via ``gigatoken`` with zero-box ``int8`` ``attention_mask``, or ``None``."""
+    if not eligible:
+        return None
     encoder = prepare_bulk_encoder(tokenizer, reset_backend=True)
     if encoder is None:
         return None
+    logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     rows = keyed_by_fingerprint(dataset).select_columns(config.text_field)
     eos_id = tokenizer.eos_token_id
     cap = config.max_length - 1 if not config.pack_sequences else None
@@ -346,11 +343,9 @@ def tokenize_dataset(
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
-    if _supports_bulk_text_tokenization(dataset, tokenizer, config):
-        logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-        tokenized = _tokenize_text_bulk(dataset, tokenizer, config, split_name)
-        if tokenized is not None:
-            return tokenized
+    tokenized = _tokenize_text_bulk(dataset, tokenizer, config, split_name)
+    if tokenized is not None:
+        return tokenized
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 

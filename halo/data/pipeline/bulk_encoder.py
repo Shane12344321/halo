@@ -129,9 +129,8 @@ def _verify_equivalence(backend: Tokenizer, gt: object) -> bool:
             probes.append(" mid ".join(added[-_MAX_SPECIAL_PROBES:]))
     try:
         expected = [enc.ids for enc in backend.encode_batch_fast(probes, add_special_tokens=False)]
-        actual = gt.encode_batch(
-            _arrow_string_chunk_to_awkward(pa.array(probes, type=pa.string())), parallel=False
-        ).to_list()
+        probe_ak = _arrow_string_chunk_to_awkward(pa.array(probes, type=pa.string()))
+        actual = gt.encode_batch(probe_ak, parallel=False).to_list()
     except Exception:
         return False
     return actual == expected
@@ -158,10 +157,8 @@ class BulkEncoder:
             raise ValueError(f"cap must be non-negative, got {cap}.")
         non_empty = [c for c in (col.chunks if isinstance(col, pa.ChunkedArray) else [col]) if len(c) > 0]
         if not non_empty:
-            return pa.chunked_array(
-                [pa.ListArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([], type=pa.int32()))],
-                type=pa.list_(pa.int32()),
-            )
+            empty = pa.ListArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([], type=pa.int32()))
+            return pa.chunked_array([empty], type=pa.list_(pa.int32()))
         if (
             len(non_empty) > 1
             and sum(len(c) for c in non_empty) // len(non_empty) < _SMALL_CHUNK_COMBINE_ROWS
@@ -211,7 +208,7 @@ def prepare_bulk_encoder(
     vocab_size = backend.get_vocab_size(with_added_tokens=True)
     if vocab_size > INT32_MAX:
         return None
-    version = (vocab_size, len(backend.get_added_tokens_decoder()))
+    version = (vocab_size, len(tokenizer.all_special_tokens))
     key = id(backend)
     with _cache_lock:
         entry = _encoders.get(key)
