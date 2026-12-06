@@ -151,14 +151,14 @@ def _finalize_token_arrays(
     return _wrap_int32_list_chunks(offs, toks_i32)
 
 
-def _verify_equivalence(backend: Tokenizer, gt: object) -> bool:
+def _verify_equivalence(tokenizer: PreTrainedTokenizer, backend: Tokenizer, gt: object) -> bool:
     """Whether ``gt.encode_batch`` matches ``backend.encode_batch_fast(..., add_special_tokens=False)`` on probes."""
     probes = list(_EQUIVALENCE_PROBES)
-    added = [tok.content for tok in backend.get_added_tokens_decoder().values() if tok.content]
-    if added:
-        probes.append(" mid ".join(added[:_MAX_SPECIAL_PROBES]))
-        if len(added) > _MAX_SPECIAL_PROBES:
-            probes.append(" mid ".join(added[-_MAX_SPECIAL_PROBES:]))
+    specials = [tok for tok in tokenizer.all_special_tokens if tok]
+    if specials:
+        probes.append(" mid ".join(specials[:_MAX_SPECIAL_PROBES]))
+        if len(specials) > _MAX_SPECIAL_PROBES:
+            probes.append(" mid ".join(specials[-_MAX_SPECIAL_PROBES:]))
     try:
         expected = [enc.ids for enc in backend.encode_batch_fast(probes, add_special_tokens=False)]
         probe_ak = _arrow_string_chunk_to_awkward(pa.array(probes, type=pa.string()))
@@ -254,7 +254,7 @@ def prepare_bulk_encoder(
         gt = prebuilt_gt if prebuilt_gt is not None else gigatoken.Tokenizer.from_json(backend.to_str())
     except Exception:
         gt = None
-    encoder = BulkEncoder(gt) if (gt is not None and _verify_equivalence(backend, gt)) else None
+    encoder = BulkEncoder(gt) if (gt is not None and _verify_equivalence(tokenizer, backend, gt)) else None
     with _cache_lock:
         if len(_encoders) >= _MAX_CACHED_ENCODERS and key not in _encoders:
             _encoders.pop(next(iter(_encoders)))

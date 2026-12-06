@@ -1,5 +1,6 @@
 """Packing raw strings whose appended EOS makes row validity known before tokenization."""
 
+import contextlib
 import functools
 import os
 import queue
@@ -92,6 +93,17 @@ def _filter_nonempty_strings(col: pa.Array) -> pa.Array:
     return pc.take(col, indices) if len(indices) else col.slice(0, 0)
 
 
+def _put_or_stop(target_queue: queue.Queue, item: object, stop_event: threading.Event) -> bool:
+    """Enqueue ``item`` while polling ``stop_event``, preventing stage deadlocks if a downstream thread fails."""
+    while not stop_event.is_set():
+        try:
+            target_queue.put(item, timeout=0.05)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
 def stream_pack_parquet_batches(
     parquet_queue: queue.Queue[tuple[pa.Array | None, BaseException | None]],
     stop_event: threading.Event,
@@ -101,8 +113,8 @@ def stream_pack_parquet_batches(
     split: str,
     num_proc: int,
 ) -> Dataset:
-    """3-stage streaming raw-text pack: consume Arrow string batches from ``parquet_queue`` aligned to TRL's pack
-    batch boundary, bulk-encode on Rayon threads, and pack+stream to one Arrow cache file on a writer thread."""
+    """4-stage streaming raw-text pack: consume Arrow string batches from ``parquet_queue`` aligned to TRL's pack
+    batch boundary, bulk-encode on Rayon threads, pack on a packer thread, and stream Arrow IPC on a writer thread."""
     packer, batch_rows = resolve_pack_strategy(config.packing_strategy)
     cache_strategy = "wrapped_documents" if config.packing_strategy == "wrapped" else config.packing_strategy
     cache_file_name = f"scratch-pack-{cache_strategy}-{config.max_length}-{split}-{uuid.uuid4().hex}.arrow"
@@ -111,27 +123,55 @@ def stream_pack_parquet_batches(
 
     def pack_rows(cache_file_name: str, **_kwargs) -> Dataset:
         enc_q: queue.Queue[pa.Table | None] = queue.Queue(maxsize=_STREAM_QUEUE_DEPTH)
+        packed_q: queue.Queue[pa.Table | None] = queue.Queue(maxsize=_STREAM_QUEUE_DEPTH * 4)
         writer_result: list[Dataset] = []
-        writer_error: list[BaseException] = []
+        stage_error: list[BaseException] = []
 
-        def pack_and_write() -> None:
+        def pack_stage() -> None:
+            try:
+                while not stop_event.is_set():
+                    try:
+                        encoded = enc_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if encoded is None:
+                        break
+                    for start in range(0, encoded.num_rows, batch_rows):
+                        if not _put_or_stop(
+                            packed_q, packer(encoded.slice(start, batch_rows), config.max_length), stop_event
+                        ):
+                            return
+            except BaseException as exc:
+                stage_error.append(exc)
+                stop_event.set()
+            finally:
+                with contextlib.suppress(queue.Full):
+                    packed_q.put_nowait(None)
+
+        def write_stage() -> None:
             try:
 
                 def iter_packed():
                     while True:
-                        encoded = enc_q.get()
-                        if encoded is None:
+                        if stop_event.is_set() and packed_q.empty():
                             break
-                        for start in range(0, encoded.num_rows, batch_rows):
-                            yield packer(encoded.slice(start, batch_rows), config.max_length)
+                        try:
+                            item = packed_q.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        yield item
 
                 writer_result.append(save_arrow_tables(iter_packed(), cache_file_name))
             except BaseException as exc:
-                writer_error.append(exc)
+                stage_error.append(exc)
                 stop_event.set()
 
-        writer = threading.Thread(target=pack_and_write, name="pack-write", daemon=True)
-        writer.start()
+        packer_thread = threading.Thread(target=pack_stage, name="pack-bfd", daemon=True)
+        writer_thread = threading.Thread(target=write_stage, name="pack-write", daemon=True)
+        packer_thread.start()
+        writer_thread.start()
         total_input = 0
         total_accepted = 0
         carry: list[pa.Array] = []
@@ -143,8 +183,8 @@ def stream_pack_parquet_batches(
                     raise reader_err
                 if col is None:
                     break
-                if writer_error:
-                    raise writer_error[0]
+                if stage_error:
+                    raise stage_error[0]
                 total_input += len(col)
                 accepted = _filter_nonempty_strings(col)
                 if not len(accepted):
@@ -163,10 +203,13 @@ def stream_pack_parquet_batches(
                         rem = combined.slice(emit_n)
                         carry, carry_len = list(rem.chunks), len(rem)
                     ids = encoder.encode_arrow(to_encode, eos_id=eos_id, parallel=parallel)
-                    enc_q.put(pa.Table.from_arrays([ids], names=["input_ids"]))
-            if carry_len > 0:
+                    if not _put_or_stop(enc_q, pa.Table.from_arrays([ids], names=["input_ids"]), stop_event):
+                        break
+            if carry_len > 0 and not stop_event.is_set():
                 ids = encoder.encode_arrow(pa.chunked_array(carry), eos_id=eos_id, parallel=parallel)
-                enc_q.put(pa.Table.from_arrays([ids], names=["input_ids"]))
+                _put_or_stop(enc_q, pa.Table.from_arrays([ids], names=["input_ids"]), stop_event)
+            if stage_error:
+                raise stage_error[0]
             if total_input == 0:
                 raise ValueError(f"Cannot pack the {split} split: it has no rows.")
             if total_accepted == 0:
@@ -176,13 +219,16 @@ def stream_pack_parquet_batches(
                 )
         except BaseException:
             stop_event.set()
-            enc_q.put(None)
-            writer.join()
+            with contextlib.suppress(queue.Full):
+                enc_q.put_nowait(None)
+            packer_thread.join()
+            writer_thread.join()
             raise
-        enc_q.put(None)
-        writer.join()
-        if writer_error:
-            raise writer_error[0]
+        _put_or_stop(enc_q, None, stop_event)
+        packer_thread.join()
+        writer_thread.join()
+        if stage_error:
+            raise stage_error[0]
         report_rejected_rows(total_input, total_accepted, f"tokenization of '{split}'")
         return writer_result[0]
 

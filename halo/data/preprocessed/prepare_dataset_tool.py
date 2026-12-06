@@ -70,7 +70,7 @@ logger = logging.getLogger(__name__)
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
 # Parquet streaming batch size: exact multiple of TRL's 1,000-row pack batch so streaming keeps Rayon and BFD saturated.
-_STREAM_PARQUET_BATCH_ROWS = 10_000
+_STREAM_PARQUET_BATCH_ROWS = 5_000
 _NAMED_SPECIAL_KEYS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
 _LEGACY_TOKENIZER_SIDECARS = ("added_tokens.json", "special_tokens_map.json")
 _MISTRAL_REGEX_PATCH_MIN_VOCAB = 100_000
@@ -264,44 +264,33 @@ def _load_local_fast_tokenizer(path: str) -> tuple[PreTrainedTokenizerFast, bool
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    gt_holder: list[object] = []
-    gt_thread: threading.Thread | None = None
     pre_tokenizer_patched = False
-    if _use_local_tokenizers_backend(config):
-        if getattr(config, "mode", None) == "text" and getattr(config, "tokenizer_backend", "hf") == "hf":
-            tok_json = os.path.join(config.model_name_or_path, "tokenizer.json")
-            gt_thread = threading.Thread(
-                target=lambda: gt_holder.append(preload_gigatoken_json(tok_json)),
-                name="gigatoken-load",
-                daemon=True,
+    is_local_stock = _use_local_tokenizers_backend(config)
+    if is_local_stock:
+        direct = _load_local_fast_tokenizer(config.model_name_or_path)
+        if direct is not None:
+            tokenizer, pre_tokenizer_patched = direct
+        else:
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
             )
-            gt_thread.start()
-        try:
-            direct = _load_local_fast_tokenizer(config.model_name_or_path)
-            if direct is not None:
-                tokenizer, pre_tokenizer_patched = direct
-            else:
-                tokenizer = PreTrainedTokenizerFast.from_pretrained(
-                    config.model_name_or_path, trust_remote_code=config.trust_remote_code
-                )
-        finally:
-            if gt_thread is not None:
-                gt_thread.join()
-        pre_override_vocab = tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True)
     else:
         tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
-        pre_override_vocab = -1
+    vocab_mutated = bool(config.pad_token or config.eos_token or config.bos_token or tokenizer.pad_token is None)
     apply_tokenizer_overrides(tokenizer, config)
     if (
-        gt_holder
-        and gt_holder[0] is not None
+        is_local_stock
         and not pre_tokenizer_patched
+        and not vocab_mutated
+        and getattr(config, "mode", None) == "text"
+        and getattr(config, "tokenizer_backend", "hf") == "hf"
         and not tokenizer.split_special_tokens
-        and tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True) == pre_override_vocab
     ):
-        prepare_bulk_encoder(tokenizer, prebuilt_gt=gt_holder[0])
+        gt = preload_gigatoken_json(os.path.join(config.model_name_or_path, "tokenizer.json"))
+        if gt is not None:
+            prepare_bulk_encoder(tokenizer, prebuilt_gt=gt)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
