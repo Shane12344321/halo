@@ -65,7 +65,7 @@ def _centered_rms_norm_bwd_dx_kernel(
     inv_rms = tl.load(inv_rms_ptr + row)
     m = dy * (1.0 + w)
     c = (tl.sum(m * x, axis=0) / width) * (inv_rms * inv_rms)
-    dx = inv_rms * m - c * x
+    dx = inv_rms * (m - c * x)
     tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
 
 
@@ -97,7 +97,7 @@ def _centered_rms_norm_bwd_dx_dw_kernel(
         inv_rms = tl.load(inv_rms_ptr + row)
         m = dy * scale
         c = (tl.sum(m * x, axis=0) / width) * (inv_rms * inv_rms)
-        dx = inv_rms * m - c * x
+        dx = inv_rms * (m - c * x)
         tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
         dw_acc += (dy * x) * inv_rms
     tl.store(partial_dw_ptr + pid * width + cols, dw_acc, mask=mask)
