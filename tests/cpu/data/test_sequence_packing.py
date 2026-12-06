@@ -199,11 +199,12 @@ def test_write_artifact_hardlinks_unmodified_arrow_and_survives_scratch_cleanup(
     with scratch_dataset_maps(scratch):
         result = preprocess_dataset(raw, tokenizer, config, output_dir=str(out_dir))
         train_files = result["train"].cache_files
-        assert len(train_files) == 1
-        src_inode = os.stat(train_files[0]["filename"]).st_ino
-        dst_arrow = out_dir / "train" / "data-00000-of-00001.arrow"
-        assert dst_arrow.is_file()
-        assert os.stat(dst_arrow).st_ino == src_inode, "unmodified on-disk Arrow cache should be hardlinked"
+        assert train_files
+        for idx, entry in enumerate(train_files):
+            src_inode = os.stat(entry["filename"]).st_ino
+            dst_arrow = out_dir / "train" / f"data-{idx:05d}-of-{len(train_files):05d}.arrow"
+            assert dst_arrow.is_file()
+            assert os.stat(dst_arrow).st_ino == src_inode, "unmodified on-disk Arrow cache should be hardlinked"
 
     assert not os.path.exists(scratch), "scratch cleanup removes the source link"
     reloaded = load_from_disk(str(out_dir))["train"]
