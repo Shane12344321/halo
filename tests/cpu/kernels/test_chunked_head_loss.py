@@ -81,7 +81,7 @@ def test_fused_head_ce_matches_eager_muse_forward_and_backward(
     labels[1, 7:9] = LABEL_IGNORE_INDEX
 
     if use_shift_labels:
-        shift_labels = torch.nn.functional.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
+        shift_labels = torch.nn.functional.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].contiguous()
         call_labels = None
     else:
         shift_labels = None
