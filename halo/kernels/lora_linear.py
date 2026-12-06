@@ -78,8 +78,9 @@ class _FusedSigmoidMulFn(torch.autograd.Function):
 
 
 def fused_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """``x * torch.sigmoid(gate)`` in a single Triton kernel on CUDA (preserving fp32 sigmoid numerics), eager on CPU."""
-    if x.is_cuda and gate.is_cuda and x.shape == gate.shape and x.dtype == gate.dtype:
+    """``x * torch.sigmoid(gate)`` in a single Triton kernel on CUDA (preserving fp32 sigmoid numerics), eager on CPU
+    or fp64."""
+    if x.is_cuda and gate.is_cuda and x.shape == gate.shape and x.dtype == gate.dtype and x.dtype != torch.float64:
         return _FusedSigmoidMulFn.apply(x, gate)
     return x * torch.sigmoid(gate)
 
@@ -202,7 +203,11 @@ def _extract_vanilla_lora(
     base = getattr(module, "base_layer", None)
     if base is None or module._forward_pre_hooks or module._forward_hooks:
         return None
-    if getattr(module, "disable_adapters", False) or getattr(module, "merged", False):
+    if (
+        getattr(module, "disable_adapters", False)
+        or getattr(module, "merged", False)
+        or getattr(module, "fan_in_fan_out", False)
+    ):
         return None
     active = getattr(module, "active_adapters", None)
     if not active or len(active) != 1:
@@ -213,13 +218,23 @@ def _extract_vanilla_lora(
         return None
     if adapter in getattr(module, "lora_variant", ()):
         return None
+    use_dora = getattr(module, "use_dora", None)
+    if isinstance(use_dora, dict) and use_dora.get(adapter, False):
+        return None
+    dropout_mod = module.lora_dropout[adapter]
+    if (
+        not isinstance(dropout_mod, (nn.Identity, nn.Dropout))
+        or dropout_mod._forward_pre_hooks
+        or dropout_mod._forward_hooks
+    ):
+        return None
     lora_a = lora_a_dict[adapter]
     lora_b = module.lora_B[adapter]
     if not (_is_plain_linear(base) and _is_plain_linear(lora_a) and _is_plain_linear(lora_b)):
         return None
     if not (x.dtype == base.weight.dtype == lora_a.weight.dtype == lora_b.weight.dtype):
         return None
-    return base, lora_a, lora_b, module.lora_dropout[adapter], float(module.scaling[adapter])
+    return base, lora_a, lora_b, dropout_mod, float(module.scaling[adapter])
 
 
 def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -229,7 +244,7 @@ def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if parts is None:
         return module(x)
     base, lora_a, lora_b, dropout_mod, scaling = parts
-    if isinstance(dropout_mod, nn.Dropout) and dropout_mod.p > 0.0 and module.training:
+    if isinstance(dropout_mod, nn.Dropout) and dropout_mod.p > 0.0 and dropout_mod.training:
         x_drop = F.dropout(x, p=dropout_mod.p, training=True)
         return _FusedLoraLinearFn.apply(x, x_drop, base.weight, lora_a.weight, lora_b.weight, scaling)
     return _FusedLoraLinearNoDropFn.apply(x, base.weight, lora_a.weight, lora_b.weight, scaling)

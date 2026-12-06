@@ -1,6 +1,6 @@
-"""Muse Glimmer's fused forwards: chunked fused linear cross-entropy for the 202k-vocab head, fused vanilla PEFT LoRA
-projections via ``addmm_``, Triton SwiGLU, Triton RoPE, and Triton attention output sigmoid gating, keeping stock
-behavior outside training and preserving every PEFT adapter key."""
+"""Muse Glimmer fused forwards: chunked head cross-entropy, Triton Gemma-2 ``(1 + w)`` centered RMSNorm, native
+``F.rms_norm`` for ``MuseGlimmerRMSNorm``, fused vanilla PEFT LoRA ``addmm_``, Triton SwiGLU, Triton RoPE, and Triton
+attention output sigmoid gating, each warmed at model load so no kernel compiles mid-run."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.kernels.centered_rms_norm import centered_rms_norm
 from halo.kernels.chunked_head_loss import fused_head_cross_entropy, warm_fused_head_cross_entropy
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.jit_cache import pin_liger_impls
@@ -24,6 +26,8 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
 UPSTREAM_TEXT_MLP_FORWARD = modeling_muse_glimmer.MuseGlimmerTextMLP.forward
 UPSTREAM_TEXT_ATTENTION_FORWARD = modeling_muse_glimmer.MuseGlimmerTextAttention.forward
+UPSTREAM_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerRMSNorm.forward
+UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward
 
 _EXPECTED_FORWARD_PARAMETERS = (
     "self",
@@ -202,6 +206,16 @@ def _attention_forward(
     cache=None,
     **kwargs,
 ):
+    if cache is not None:
+        return UPSTREAM_TEXT_ATTENTION_FORWARD(
+            self,
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            cache=cache,
+            **kwargs,
+        )
+
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -214,13 +228,10 @@ def _attention_forward(
 
     if position_embeddings is not None:
         cos, sin = position_embeddings
-        if query_states.is_cuda:
+        if query_states.is_cuda and query_states.dtype != torch.float64 and cos.shape[-1] == self.head_dim:
             query_states, key_states = liger_rotary_pos_emb(query_states, key_states, cos, sin)
         else:
             query_states, key_states = modeling_muse_glimmer.apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-    if cache is not None:
-        key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
     attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
         self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
@@ -244,48 +255,131 @@ def _attention_forward(
     return attn_output, attn_weights
 
 
+def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    weight = self.weight if self.with_scale else None
+    shape = (hidden_states.shape[-1],)
+    if weight is not None and weight.dtype != hidden_states.dtype:
+        return F.rms_norm(hidden_states.float(), shape, weight.float(), self.eps).type_as(hidden_states)
+    return F.rms_norm(hidden_states, shape, weight, self.eps)
+
+
+def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
+    return centered_rms_norm(x, self.weight, self.eps)
+
+
+def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
+    """Underlying local weight tensor of a plain or PEFT-wrapped linear, safe under TP DTensor."""
+    base = getattr(module, "base_layer", module)
+    weight = getattr(base, "weight", None)
+    if weight is None:
+        return None
+    local = getattr(weight, "_local_tensor", None)
+    return local if isinstance(local, torch.Tensor) else weight
+
+
 def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
-    if not isinstance(model, modeling_muse_glimmer.MuseGlimmerForConditionalGeneration):
-        return
-    text_cfg = model.config.text_config
-    head = getattr(model, "lm_head", None)
-    weight = getattr(head, "weight", None)
-    if weight is None or not weight.is_cuda:
-        return
-    device, dtype = weight.device, weight.dtype
-    if _is_fusable_linear_head(model, text_cfg.vocab_size):
-        warm_fused_head_cross_entropy(
-            head,
-            logit_scale=text_cfg.output_multiplier,
-            softcap=text_cfg.final_logit_softcapping,
-        )
-    # Warm Triton SwiGLU, sigmoid gate, and RoPE kernels so no JIT compilation happens mid-run.
-    gate = torch.zeros((2, text_cfg.intermediate_size), device=device, dtype=dtype, requires_grad=True)
-    up = torch.zeros((2, text_cfg.intermediate_size), device=device, dtype=dtype, requires_grad=True)
-    GluCombine.silu()(gate, up).sum().backward()
-    warm_fused_sigmoid_mul(device, dtype)
-    head_dim = getattr(text_cfg, "head_dim", text_cfg.hidden_size // text_cfg.num_attention_heads)
-    q = torch.zeros((1, text_cfg.num_attention_heads, 8, head_dim), device=device, dtype=dtype, requires_grad=True)
-    k = torch.zeros((1, text_cfg.num_key_value_heads, 8, head_dim), device=device, dtype=dtype, requires_grad=True)
-    cos = torch.ones((1, 8, head_dim), device=device, dtype=dtype)
-    sin = torch.zeros((1, 8, head_dim), device=device, dtype=dtype)
-    q_rot, k_rot = liger_rotary_pos_emb(q, k, cos, sin)
-    (q_rot.sum() + k_rot.sum()).backward()
+    """Warm head CE, SwiGLU, sigmoid gate, and RoPE Triton kernels from live modules (including PP stages and TP)."""
+    if isinstance(model, modeling_muse_glimmer.MuseGlimmerForConditionalGeneration):
+        text_cfg = model.config.text_config
+        head = getattr(model, "lm_head", None)
+        weight = getattr(head, "weight", None)
+        if weight is not None and weight.is_cuda and _is_fusable_linear_head(model, text_cfg.vocab_size):
+            warm_fused_head_cross_entropy(
+                head,
+                logit_scale=text_cfg.output_multiplier,
+                softcap=text_cfg.final_logit_softcapping,
+            )
+
+    seen_mlp: set[tuple[int, torch.dtype, torch.device]] = set()
+    seen_attn: set[tuple[int, int, int, torch.dtype, torch.device]] = set()
+    seen_sigmoid: set[tuple[torch.dtype, torch.device]] = set()
+
+    for module in model.modules():
+        if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
+            w = _local_linear_weight(module.gate_proj)
+            if w is None or not w.is_cuda or w.dtype == torch.float64:
+                continue
+            key = (w.shape[0], w.dtype, w.device)
+            if key not in seen_mlp:
+                seen_mlp.add(key)
+                gate = torch.zeros((2, w.shape[0]), device=w.device, dtype=w.dtype, requires_grad=True)
+                up = torch.zeros((2, w.shape[0]), device=w.device, dtype=w.dtype, requires_grad=True)
+                GluCombine.silu()(gate, up).sum().backward()
+        elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
+            wq = _local_linear_weight(module.q_proj)
+            wk = _local_linear_weight(module.k_proj)
+            if wq is None or wk is None or not wq.is_cuda or wq.dtype == torch.float64:
+                continue
+            sig_key = (wq.dtype, wq.device)
+            if sig_key not in seen_sigmoid:
+                seen_sigmoid.add(sig_key)
+                warm_fused_sigmoid_mul(wq.device, wq.dtype)
+            head_dim = module.head_dim
+            num_q_heads = wq.shape[0] // head_dim
+            num_kv_heads = wk.shape[0] // head_dim
+            attn_key = (num_q_heads, num_kv_heads, head_dim, wq.dtype, wq.device)
+            if attn_key not in seen_attn and num_q_heads > 0 and num_kv_heads > 0:
+                seen_attn.add(attn_key)
+                # Warm both 8 and 16 (divisible by 16) so Triton never recompiles at production seq_lens 1k..32k.
+                for seq_len in (8, 16):
+                    q = torch.zeros(
+                        (1, num_q_heads, seq_len, head_dim), device=wq.device, dtype=wq.dtype, requires_grad=True
+                    )
+                    k = torch.zeros(
+                        (1, num_kv_heads, seq_len, head_dim), device=wq.device, dtype=wq.dtype, requires_grad=True
+                    )
+                    cos = torch.ones((1, seq_len, head_dim), device=wq.device, dtype=wq.dtype)
+                    sin = torch.zeros((1, seq_len, head_dim), device=wq.device, dtype=wq.dtype)
+                    q_rot, k_rot = liger_rotary_pos_emb(q, k, cos, sin)
+                    (q_rot.sum() + k_rot.sum()).backward()
+
+
+def _warm_muse_glimmer_norms(model: nn.Module) -> None:
+    """Compile centered RMSNorm forward and backward on the model's exact width and dtype at load time."""
+    seen: set[tuple[int, torch.dtype, torch.device]] = set()
+    for module in model.modules():
+        if not isinstance(module, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm):
+            continue
+        weight = module.weight
+        if not weight.is_cuda or weight.dtype == torch.float64:
+            continue
+        key = (weight.shape[0], weight.dtype, weight.device)
+        if key in seen:
+            continue
+        seen.add(key)
+        dummy_x = torch.zeros((2, weight.shape[0]), device=weight.device, dtype=weight.dtype, requires_grad=True)
+        for grad_w in (False, True):
+            dummy_w = torch.zeros_like(weight, requires_grad=grad_w)
+            centered_rms_norm(dummy_x, dummy_w, module.eps).sum().backward()
 
 
 def apply_muse_glimmer_patches() -> None:
     """Idempotent."""
     pin_liger_impls()
-    register_kernel_warmup(_warm_muse_glimmer_kernels)
     cg_cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
     if cg_cls.forward is not _conditional_generation_forward:
         verify_upstream_parameters(cg_cls.forward, _EXPECTED_FORWARD_PARAMETERS, "_conditional_generation_forward")
         patch_layer_forward(cg_cls, _conditional_generation_forward)
+
     mlp_cls = modeling_muse_glimmer.MuseGlimmerTextMLP
     if mlp_cls.forward is not _mlp_forward:
         verify_upstream_parameters(mlp_cls.forward, _EXPECTED_MLP_PARAMETERS, "_mlp_forward")
         patch_layer_forward(mlp_cls, _mlp_forward)
+
     attn_cls = modeling_muse_glimmer.MuseGlimmerTextAttention
     if attn_cls.forward is not _attention_forward:
         verify_upstream_parameters(attn_cls.forward, _EXPECTED_ATTENTION_PARAMETERS, "_attention_forward")
         patch_layer_forward(attn_cls, _attention_forward)
+
+    rms = modeling_muse_glimmer.MuseGlimmerRMSNorm
+    if rms.forward is not _rms_norm_forward:
+        verify_upstream_parameters(rms.forward, ("self", "hidden_states"), "_rms_norm_forward")
+        patch_layer_forward(rms, _rms_norm_forward)
+
+    centered = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
+    if centered.forward is not _centered_rms_norm_forward:
+        verify_upstream_parameters(centered.forward, ("self", "x"), "_centered_rms_norm_forward")
+        patch_layer_forward(centered, _centered_rms_norm_forward)
+
+    register_kernel_warmup(_warm_muse_glimmer_kernels)
+    register_kernel_warmup(_warm_muse_glimmer_norms)

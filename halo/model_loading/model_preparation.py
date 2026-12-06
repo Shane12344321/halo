@@ -195,8 +195,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
-    # Else its 202k-vocab head materializes full [B, T, V] logits, softcap temporaries and fp32 CE on training steps.
-    if model_type_matches(model_config, "muse_glimmer"):
+    # Else its 202k-vocab head materializes full [B, T, V] logits and its sandwich/Q-K norms launch eager fp32 ops.
+    if model_type_matches(model_config, "muse_glimmer", "muse_glimmer_text"):
         apply_muse_glimmer_patches()
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
