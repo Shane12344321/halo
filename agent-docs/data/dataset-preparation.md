@@ -265,20 +265,18 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-For a packed raw-text bake that appends EOS, each nonempty string contributes a document. On a plain string
-column the bake skips null and empty strings. The workers encode and pack whole early batches of accepted documents
-without writing unpacked tokens or attention masks to disk; the last window splits encoding into sub-chunks so the
-tail finishes evenly. On this path, a local Parquet input whose
-uncompressed size is at most a quarter of available host RAM is decoded directly while the tokenizer loads.
-Larger or ineligible inputs are streamed to the memory-mapped Arrow copy. With multiple workers, the source
-must be memory-mapped except on Linux, where forked pack workers inherit an in-memory source copy-on-write.
+For a packed raw-text bake that appends EOS, each nonempty string contributes a document. On a plain string column the
+bake skips null and empty strings and packs accepted documents without writing unpacked tokens or attention masks to
+disk. For an eligible single-split local Parquet input, `prepare_dataset.py` streams batches directly through the
+encoder, packer, and Arrow IPC writer while overlapping tokenizer loading behind Parquet decoding; for unpacked text
+tokenization, local Parquet files fitting within a quarter of available host/cgroup RAM decode directly in memory.
 Other bakes write intermediate datasets at the tokenize, filter, label and pack steps.
 
 With a stock `PreTrainedTokenizerFast` whose backend is bit-exact under `gigatoken` (verified on an adversarial
 probe set including added tokens and Unicode edge cases, with padding, truncation, dropout and `split_special_tokens`
 off), raw-text packing and tokenization pass non-null Arrow string buffers zero-copy into `gigatoken`'s Rayon batch
 encoder (`halo/data/pipeline/bulk_encoder.py`) and pack/assemble `int32` Arrow outputs in-process without forking.
-Any incompatible tokenizer falls back to `encode_batch_fast` or scalar encoding.
+Any incompatible tokenizer falls back cleanly to stock HuggingFace tokenization.
 The scratch directory under `HF_DATASETS_CACHE` holds these intermediates until the bake ends; an S3 or Hub output
 also needs space for the baked dataset. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
@@ -288,10 +286,9 @@ A map's callable is pickled once per map, not per worker task (`_PickledOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so batch packing can
-move between whole-batch workers and the parent's tail assembly without changing rows at any worker count. Packed rows store no
-`attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
-holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
+The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so rows are identical at any
+worker count. Packed rows store no `attention_mask` (the packing collator builds its own and drops it), so a packed
+full-sequence text artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed

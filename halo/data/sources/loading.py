@@ -1,14 +1,9 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
-import contextlib
 import hashlib
-import multiprocessing
 import os
 import pickle
-import threading
-import uuid
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -22,8 +17,6 @@ from datasets import (
     load_dataset,
     load_from_disk,
 )
-from datasets.arrow_writer import ArrowWriter
-from datasets.table import MemoryMappedTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -124,169 +117,39 @@ def _available_host_ram_bytes() -> int | None:
     return min(host, cgroup) if cgroup is not None else host
 
 
-def _local_parquet_copy(path: str) -> tuple[str, str]:
-    """``(fingerprint, path of the Arrow copy)`` of a local Parquet file, both keyed by its path, size and mtime, so a
-    rewritten source reloads."""
+def _local_parquet_fingerprint(path: str) -> str:
+    """Content-stability fingerprint of a local Parquet file keyed by its path, size, and mtime."""
     stat = os.stat(path)
-    key = hashlib.md5(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
-    return key, os.path.join(datasets_cache_dir(), f"parquet-{key}.arrow")
-
-
-def _write_local_parquet_copy(path: str, target: str, partial: str) -> None:
-    """Stream ``path`` into ``partial`` and publish it as ``target`` by rename, so a peer or a killed write never maps
-    a partial file."""
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    try:
-        with (
-            pq.ParquetFile(path) as parquet,
-            ArrowWriter(features=Features.from_arrow_schema(parquet.schema_arrow), path=partial) as writer,
-        ):
-            for batch in parquet.iter_batches(batch_size=writer.writer_batch_size):
-                writer.write_table(pa.Table.from_batches([batch]))
-            writer.finalize()
-        os.replace(partial, target)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(partial)
-
-
-def _load_local_parquet(path: str) -> DatasetDict:
-    """``load_dataset("parquet")``'s ``train`` split, read in one streamed pass into an Arrow file under the datasets
-    cache and memory-mapped, so map workers reopen it by path; the builder adds a Hub request and its bookkeeping."""
-    key, target = _local_parquet_copy(path)
-    if not os.path.exists(target):
-        _write_local_parquet_copy(path, target, f"{target}.tmp-{uuid.uuid4().hex}")
-    features = Features.from_arrow_schema(pq.read_schema(path))
-    train = Dataset(
-        MemoryMappedTable.from_file(target), info=DatasetInfo(features=features), split=Split.TRAIN, fingerprint=key
-    )
-    return DatasetDict({"train": train})
+    return hashlib.md5(f"{os.path.abspath(path)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
 
 
 def _load_local_parquet_in_memory(path: str, table: pa.Table) -> DatasetDict:
-    """The same local-Parquet ``train`` split as :func:`_load_local_parquet`, backed by an already decoded table."""
-    key, _target = _local_parquet_copy(path)
+    """Single-split ``train`` DatasetDict backed by an in-memory PyArrow table decoded from a local Parquet file."""
     train = Dataset(
-        table, info=DatasetInfo(features=Features.from_arrow_schema(table.schema)), split=Split.TRAIN, fingerprint=key
+        table,
+        info=DatasetInfo(features=Features.from_arrow_schema(table.schema)),
+        split=Split.TRAIN,
+        fingerprint=_local_parquet_fingerprint(path),
     )
     return DatasetDict({"train": train})
 
 
-@contextlib.contextmanager
-def local_parquet_copy_in_child(source: str) -> Iterator[None]:
-    """While the block runs, a forked child writes a local Parquet ``source``'s Arrow copy, which
-    :func:`load_dataset_from_source` then maps without writing it again; any other source runs the block alone. The
-    child has its own GIL, so it overlaps the block's Python work, which the copy's batch-loop threads do not. A
-    failed copy raises on exit; a raising block kills the child and removes its partial file. Single-process callers only."""
-    source_type, _bucket, path = parse_dataset_source(source)
-    if (
-        "fork" not in multiprocessing.get_all_start_methods()
-        or source_type != "local"
-        or data_file_builder(path) != "parquet"
-        or not os.path.isfile(path)
-    ):
-        yield
-        return
-    _key, target = _local_parquet_copy(path)
-    if os.path.exists(target):
-        yield
-        return
-    partial = f"{target}.tmp-{uuid.uuid4().hex}"
-    child = multiprocessing.get_context("fork").Process(
-        target=_write_local_parquet_copy, args=(path, target, partial), name="parquet-copy"
-    )
-    child.start()
-    try:
-        yield
-    except BaseException:
-        child.kill()
-        raise
-    finally:
-        child.join()
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(partial)
-    if child.exitcode:
-        raise RuntimeError(
-            f"Writing the Arrow copy of {path} failed in its child process (exit code {child.exitcode}); the child's "
-            f"traceback precedes this error."
-        )
-
-
-@dataclass
-class _ThreadedLocalParquetRead:
-    table: pa.Table | None = None
-    error: BaseException | None = None
-
-
-def _has_string_field(schema: pa.Schema, name: str) -> bool:
-    if name not in schema.names:
-        return False
-    field_type = schema.field(name).type
-    return pa.types.is_string(field_type) or pa.types.is_large_string(field_type)
-
-
-def _fits_in_memory_parquet_budget(path: str, text_field: str | None = None) -> bool:
-    """Whether ``path`` is a readable local Parquet file (optionally with a string ``text_field``) whose uncompressed
-    size fits within a quarter of currently available host/cgroup RAM."""
+def _fits_in_memory_parquet_budget(path: str) -> bool:
+    """Whether ``path`` is a readable local Parquet file whose uncompressed size fits within a quarter of currently
+    available host/cgroup RAM."""
     try:
         with pq.ParquetFile(path) as parquet:
-            schema = parquet.schema_arrow
             metadata = parquet.metadata
             uncompressed_bytes = sum(
                 metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)
             )
         available = _available_host_ram_bytes()
-        return (
-            (text_field is None or _has_string_field(schema, text_field))
-            and available is not None
-            and uncompressed_bytes <= available // _IN_MEMORY_PARQUET_RAM_DIVISOR
-        )
+        return available is not None and uncompressed_bytes <= available // _IN_MEMORY_PARQUET_RAM_DIVISOR
     except Exception:
         return False
 
 
-@contextlib.contextmanager
-def local_parquet_table_in_thread(source: str, text_field: str) -> Iterator[_ThreadedLocalParquetRead]:
-    """Decode a local Parquet file to memory while the block runs when its text column can take the fused raw-text
-    pack. PyArrow's decoder releases the GIL, so the read overlaps the tokenizer load; forked pack workers then inherit
-    the immutable table copy-on-write and no temporary Arrow file is written. Inputs without a string text column,
-    with unreadable metadata, or too large for a quarter of available host RAM keep the copy-child path, and a read
-    failure raises on exit."""
-    read = _ThreadedLocalParquetRead()
-    source_type, _bucket, path = parse_dataset_source(source)
-    eligible = (
-        source_type == "local"
-        and data_file_builder(path) == "parquet"
-        and os.path.isfile(path)
-        and _fits_in_memory_parquet_budget(path, text_field)
-    )
-    if not eligible:
-        with local_parquet_copy_in_child(source):
-            yield read
-        return
-
-    def read_table() -> None:
-        try:
-            read.table = pq.read_table(path)
-        except BaseException as exc:
-            read.error = exc
-
-    thread = threading.Thread(target=read_table, name="parquet-read", daemon=True)
-    thread.start()
-    try:
-        yield read
-    finally:
-        thread.join()
-    if read.error is not None:
-        raise read.error
-
-
-def load_dataset_from_source(
-    path: str,
-    *,
-    local_parquet_table: pa.Table | None = None,
-    prefer_in_memory_parquet: bool = False,
-) -> Dataset | DatasetDict:
+def load_dataset_from_source(path: str, *, prefer_in_memory_parquet: bool = False) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -318,16 +181,13 @@ def load_dataset_from_source(
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
-            if builder == "parquet" and os.path.isfile(key):
-                if local_parquet_table is not None:
-                    return _load_local_parquet_in_memory(key, local_parquet_table)
-                if (
-                    prefer_in_memory_parquet
-                    and not os.path.exists(_local_parquet_copy(key)[1])
-                    and _fits_in_memory_parquet_budget(key)
-                ):
-                    return _load_local_parquet_in_memory(key, pq.read_table(key))
-                return _load_local_parquet(key)
+            if (
+                builder == "parquet"
+                and prefer_in_memory_parquet
+                and os.path.isfile(key)
+                and _fits_in_memory_parquet_budget(key)
+            ):
+                return _load_local_parquet_in_memory(key, pq.read_table(key))
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)

@@ -1,10 +1,8 @@
 """Packing raw strings whose appended EOS makes row validity known before tokenization."""
 
 import contextlib
-import functools
 import os
 import queue
-import sys
 import threading
 import uuid
 
@@ -12,13 +10,11 @@ import datasets
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, Value
-from datasets.table import ConcatenationTable, MemoryMappedTable
 from transformers import PreTrainedTokenizer
 
-from halo.data.pipeline.bulk_encoder import INT32_MAX, BulkEncoder, is_stock_fast_tokenizer, prepare_bulk_encoder
+from halo.data.pipeline.bulk_encoder import INT32_MAX, BulkEncoder, prepare_bulk_encoder
 from halo.data.pipeline.coordinated_map import (
     coordinated_dataset_operation,
-    coordinated_pack,
     is_scratch_cache_active,
     resolve_map_num_proc,
     resolve_pack_strategy,
@@ -26,62 +22,30 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.map_cache_key import keyed_by_fingerprint, map_cache_file_name
 from halo.data.pipeline.rejected_rows import report_rejected_rows
-from halo.data.pipeline.text_rows import encode_text_document
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
 from halo.runtime.ranks import is_multi_rank_run
 
-_is_stock_fast_tokenizer = is_stock_fast_tokenizer
 # Pack batches per bulk Rust encode call (exact multiple of TRL's pack batch size, capping peak RAM on huge corpora).
 _BULK_ENCODE_BATCH_GROUPS = 100
 _STREAM_QUEUE_DEPTH = 16
 
 
-def _is_mapped_source(dataset: Dataset) -> bool:
-    table = dataset.data
-    if isinstance(table, ConcatenationTable):
-        return all(isinstance(block, MemoryMappedTable) for row in table.blocks for block in row)
-    return isinstance(table, MemoryMappedTable)
-
-
 def supports_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> bool:
-    """With EOS, every nonempty string yields at least one id, even when the tokenizer normalizes it to nothing."""
-    workers = resolve_map_num_proc(config.num_proc)
+    """Whether ``dataset`` qualifies for in-process zero-copy bulk raw-text packing."""
     return (
         config.pack_sequences
         and config.mode == "text"
         and config.append_eos
+        and config.tokenizer_backend == "hf"
         and tokenizer.eos_token_id is not None
+        and 0 <= tokenizer.eos_token_id <= INT32_MAX
         and not is_multi_rank_run()
         and dataset.format["type"] is None
         and (config.text_field in dataset.format["columns"] or dataset.format["output_all_columns"])
         and dataset.features.get(config.text_field) in (Value("string"), Value("large_string"))
-        # Linux pack workers fork after the table is built and inherit it copy-on-write. Elsewhere datasets.map
-        # would pickle an in-memory corpus whole to every worker, so multiprocess packing needs a mapped source.
-        and (workers == 1 or _is_mapped_source(dataset) or sys.platform == "linux")
+        and prepare_bulk_encoder(tokenizer, reset_backend=True) is not None
     )
-
-
-def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: int, text_field: str) -> pa.Table:
-    if _is_stock_fast_tokenizer(tokenizer):
-        backend = tokenizer.backend_tokenizer
-        backend.no_padding()
-        backend.no_truncation()
-        backend.encode_special_tokens = tokenizer.split_special_tokens
-        if 0 <= eos_id <= INT32_MAX:
-            encoder = prepare_bulk_encoder(tokenizer)
-            col = batch.column(text_field)
-            if encoder is not None and col.null_count == 0:
-                return pa.Table.from_arrays(
-                    [encoder.encode_arrow(col, eos_id=eos_id, parallel=False)], names=["input_ids"]
-                )
-        ids = [
-            enc.ids + [eos_id]
-            for enc in backend.encode_batch_fast(batch[text_field].to_pylist(), add_special_tokens=False)
-        ]
-    else:
-        ids = [encode_text_document(text, tokenizer, eos_id, None) for text in batch[text_field].to_pylist()]
-    return pa.Table.from_arrays([pa.array(ids, type=pa.list_(pa.int64()))], names=["input_ids"])
 
 
 def _filter_nonempty_strings(col: pa.Array) -> pa.Array:
@@ -240,15 +204,27 @@ def stream_pack_parquet_batches(
     ).with_format(None)
 
 
-def _pack_bulk_text(
-    rows: Dataset,
-    encoder: BulkEncoder,
-    tokenizer: PreTrainedTokenizer,
-    config: PreprocessingConfig,
-    split: str,
-    num_proc: int,
+def pack_text_dataset(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split: str
 ) -> Dataset:
-    """Single-process zero-copy Rayon bulk encode and in-process TRL-identical packing into one Arrow cache file."""
+    """Pack accepted raw-text documents in logical row order via single-process bulk Rust encoding."""
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    encoder = prepare_bulk_encoder(tokenizer, reset_backend=True)
+    assert encoder is not None
+    rows = keyed_by_fingerprint(dataset).select_columns(config.text_field)
+    if len(rows):
+        valid = pc.greater(pc.binary_length(rows.data.column(config.text_field)), 0)
+        if rows._indices is not None:
+            valid = pc.take(valid, rows._indices.column(0))
+        accepted = pc.indices_nonzero(valid)
+        if len(accepted) != len(rows):
+            if not len(accepted):
+                raise ValueError(
+                    f"Every example in the '{split}' split was dropped during tokenization: "
+                    f"{config.text_field!r} contains no nonempty text. Check text_field and the source rows."
+                )
+            rows = rows.select(accepted.to_numpy(), keep_in_memory=True)
+    report_rejected_rows(len(dataset), len(rows), f"tokenization of '{split}'")
     packer, batch_rows = resolve_pack_strategy(config.packing_strategy)
     cache_strategy = "wrapped_documents" if config.packing_strategy == "wrapped" else config.packing_strategy
     cache_file_name = (
@@ -256,7 +232,7 @@ def _pack_bulk_text(
         if is_scratch_cache_active()
         else map_cache_file_name(
             "bulk_encode_pack",
-            _pack_bulk_text,
+            pack_text_dataset,
             rows,
             split,
             {
@@ -270,7 +246,7 @@ def _pack_bulk_text(
         )
     )
     eos_id = tokenizer.eos_token_id
-    parallel = None if num_proc > 1 else False
+    parallel = None if resolve_map_num_proc(config.num_proc) > 1 else False
     superbatch = batch_rows * _BULK_ENCODE_BATCH_GROUPS
 
     def pack_rows(cache_file_name: str, load_from_cache_file: bool, **_kwargs) -> Dataset:
@@ -300,36 +276,3 @@ def _pack_bulk_text(
         num_proc=1,
         cache_file_name=cache_file_name,
     ).with_format(None)
-
-
-def pack_text_dataset(
-    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split: str
-) -> Dataset:
-    """Pack accepted documents in logical row order via bulk Rust encoding or worker-pooled fallback."""
-    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
-    encoder = (
-        prepare_bulk_encoder(tokenizer, reset_backend=True)
-        if config.tokenizer_backend == "hf" and 0 <= tokenizer.eos_token_id <= INT32_MAX
-        else None
-    )
-    rows = keyed_by_fingerprint(dataset).select_columns(config.text_field)
-    if len(rows):
-        valid = pc.greater(pc.binary_length(rows.data.column(config.text_field)), 0)
-        if rows._indices is not None:
-            valid = pc.take(valid, rows._indices.column(0))
-        accepted = pc.indices_nonzero(valid)
-        if len(accepted) != len(rows):
-            if not len(accepted):
-                raise ValueError(
-                    f"Every example in the '{split}' split was dropped during tokenization: "
-                    f"{config.text_field!r} contains no nonempty text. Check text_field and the source rows."
-                )
-            rows = rows.select(accepted.to_numpy(), keep_in_memory=True)
-    report_rejected_rows(len(dataset), len(rows), f"tokenization of '{split}'")
-    num_proc = resolve_map_num_proc(config.num_proc)
-    if encoder is not None:
-        return _pack_bulk_text(rows, encoder, tokenizer, config, split, num_proc)
-    encode = functools.partial(
-        _encode_documents, tokenizer=tokenizer, eos_id=tokenizer.eos_token_id, text_field=config.text_field
-    )
-    return coordinated_pack(rows, config.max_length, config.packing_strategy, split, num_proc, encode_batch=encode)

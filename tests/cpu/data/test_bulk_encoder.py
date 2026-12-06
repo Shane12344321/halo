@@ -341,11 +341,10 @@ def test_prefer_in_memory_parquet_skips_arrow_copy_and_respects_ram_budget(tmp_p
     assert isinstance(in_mem.data, InMemoryTable)
     assert not list((tmp_path / "cache").glob("parquet-*.arrow")) if (tmp_path / "cache").exists() else True
 
-    # Under an insufficient RAM budget, falls back to the streamed memory-mapped Arrow copy.
+    # Under an insufficient RAM budget, falls back to datasets' memory-mapped Parquet loader.
     monkeypatch.setattr(loading, "_available_host_ram_bytes", lambda: 1)
     mapped = load_dataset_from_source(str(path), prefer_in_memory_parquet=True)["train"]
     assert isinstance(mapped.data, MemoryMappedTable)
-    assert list((tmp_path / "cache").glob("parquet-*.arrow"))
 
 
 def test_direct_local_fast_tokenizer_matches_from_pretrained_and_respects_sidecars(tmp_path):
