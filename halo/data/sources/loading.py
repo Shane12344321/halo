@@ -80,19 +80,48 @@ _UNDECLARED = object()
 _IN_MEMORY_PARQUET_RAM_DIVISOR = 4
 
 
+def _cgroup_available_ram_bytes() -> int | None:
+    """Remaining container memory headroom from cgroup v2 or v1, or ``None`` when uncapped/unavailable."""
+    for limit_path, usage_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            with open(limit_path) as fh:
+                raw = fh.read().strip()
+            if not raw or raw == "max":
+                continue
+            limit = int(raw)
+            if limit <= 0 or limit >= (1 << 60):
+                continue
+            with open(usage_path) as fh:
+                usage = int(fh.read().strip())
+            return max(0, limit - usage)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _available_host_ram_bytes() -> int | None:
-    """Currently available host RAM, or ``None`` where the platform cannot say."""
+    """Currently available host (and container cgroup) RAM, or ``None`` where the platform cannot say."""
+    host: int | None = None
     try:
         with open("/proc/meminfo") as fh:
             for line in fh:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
+                    host = int(line.split()[1]) * 1024
+                    break
     except (OSError, ValueError, IndexError):
         pass
-    try:
-        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (AttributeError, OSError, ValueError):
-        return None
+    if host is None:
+        try:
+            host = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (AttributeError, OSError, ValueError):
+            host = None
+    cgroup = _cgroup_available_ram_bytes()
+    if host is None:
+        return cgroup
+    return min(host, cgroup) if cgroup is not None else host
 
 
 def _local_parquet_copy(path: str) -> tuple[str, str]:
@@ -150,7 +179,12 @@ def local_parquet_copy_in_child(source: str) -> Iterator[None]:
     child has its own GIL, so it overlaps the block's Python work, which the copy's batch-loop threads do not. A
     failed copy raises on exit; a raising block kills the child and removes its partial file. Single-process callers only."""
     source_type, _bucket, path = parse_dataset_source(source)
-    if source_type != "local" or data_file_builder(path) != "parquet" or not os.path.isfile(path):
+    if (
+        "fork" not in multiprocessing.get_all_start_methods()
+        or source_type != "local"
+        or data_file_builder(path) != "parquet"
+        or not os.path.isfile(path)
+    ):
         yield
         return
     _key, target = _local_parquet_copy(path)
@@ -270,7 +304,7 @@ def load_dataset_from_source(path: str, *, local_parquet_table: pa.Table | None 
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
-            if builder == "parquet":
+            if builder == "parquet" and os.path.isfile(key):
                 if local_parquet_table is not None:
                     return _load_local_parquet_in_memory(key, local_parquet_table)
                 return _load_local_parquet(key)

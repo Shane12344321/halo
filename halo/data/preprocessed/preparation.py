@@ -217,7 +217,9 @@ def _resolve_whole_arrow_files(split_data: Dataset) -> list[str] | None:
 
 def _try_link_split_to_disk(split_data: Dataset, split_dir: str) -> bool:
     """Hardlink unmodified Arrow cache file(s) directly into ``split_dir`` with ``datasets`` state/info sidecars.
-    Returns False only when the split cannot be linked (in-memory, sliced, media-bearing, or cross-device)."""
+    Returns False only when the split cannot be linked (in-memory, sliced, media-bearing, existing, or cross-device)."""
+    if os.path.exists(split_dir):
+        return False
     paths = _resolve_whole_arrow_files(split_data)
     if paths is None:
         return False

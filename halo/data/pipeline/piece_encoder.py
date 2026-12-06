@@ -51,12 +51,6 @@ _ASCII_OUTSIDE_ATOMS = {
 }
 # Complement shorthands agree with ASCII negation on any non-ASCII char that does not match their positive class.
 _COMPLEMENT_POSITIVE = {r"\S": r"\s", r"\D": r"\d", r"\W": r"\w"}
-
-# Exact algebraic factoring of the Mistral/Tekken upper+lower dual branch to eliminate C-engine backtracking.
-_MISTRAL_DUAL_ASCII = r"[^\r\nA-Za-z0-9]?[A-Z]*[a-z]+|[^\r\nA-Za-z0-9]?[A-Z]+[a-z]*"
-_MISTRAL_FACTORED_ASCII = (
-    r" (?:[a-z]++|[A-Z]++[a-z]*+)|[.,](?= )|[a-z]++|[A-Z]++[a-z]*+|[^\r\nA-Za-z0-9](?:[a-z]++|[A-Z]++[a-z]*+)"
-)
 _LATIN1_SAMPLE = "".join(chr(point) for point in range(256))
 
 # One step of a split pattern outside and inside a character class, whose meaning the two regex engines share once
@@ -82,7 +76,7 @@ _BYTE_SAMPLE = "".join(
     if not 0xD800 <= point < 0xE000
 )
 
-_encoders: dict[int, tuple[Tokenizer, "PieceEncoder | None"]] = {}
+_encoders: dict[int, tuple[Tokenizer, "PieceEncoder | None", int]] = {}
 
 
 def _pattern_atoms(pattern: str) -> list[str] | None:
@@ -116,6 +110,7 @@ def _pattern_atoms(pattern: str) -> list[str] | None:
 def _translate_atoms(pattern: str, set_atoms: dict[str, str], outside_atoms: dict[str, str]) -> str | None:
     """Rewrite Unicode class atoms in ``pattern`` using ``set_atoms``/``outside_atoms``, or ``None`` if unsupported."""
     parts: list[str] = []
+    groups: list[str] = []
     in_set = False
     set_has_item = False
     position = 0
@@ -132,6 +127,14 @@ def _translate_atoms(pattern: str, set_atoms: dict[str, str], outside_atoms: dic
                 parts.append(mapped)
                 if in_set:
                     set_has_item = True
+        elif kind in ("fold", "group"):
+            groups.append(kind)
+            parts.append(text)
+        elif kind == "close":
+            if not groups:
+                return None
+            groups.pop()
+            parts.append(text)
         elif kind == "set":
             in_set = True
             set_has_item = False
@@ -142,27 +145,13 @@ def _translate_atoms(pattern: str, set_atoms: dict[str, str], outside_atoms: dic
             in_set = False
             parts.append(text)
         else:
+            if kind == "literal" and "fold" in groups and not text.isascii():
+                return None
             parts.append(text)
             if in_set:
                 set_has_item = True
         position = step.end()
-    return None if in_set else "".join(parts)
-
-
-def _compile_ascii_pattern(pattern: str) -> re.Pattern | None:
-    """Stdlib C ``re`` pattern matching ``pattern`` on ASCII and non-atom Unicode punctuation, or ``None`` if an atom
-    has no ASCII equivalent."""
-    ascii_pat = _translate_atoms(pattern, _ASCII_SET_ATOMS, _ASCII_OUTSIDE_ATOMS)
-    if ascii_pat is None:
-        return None
-    if _MISTRAL_DUAL_ASCII in ascii_pat:
-        ascii_pat = ascii_pat.replace(_MISTRAL_DUAL_ASCII, _MISTRAL_FACTORED_ASCII)
-        ascii_pat = ascii_pat.replace(r" ?[^ \t\n\r\f\vA-Za-z0-9]+[\r\n/]*", r" ?[^ \t\n\r\f\vA-Za-z0-9]++[\r\n/]*+")
-        ascii_pat = ascii_pat.replace(r"[ \t\n\r\f\v]*[\r\n]+", r"[ \t\n\r\f\v]*[\r\n]++")
-    try:
-        return re.compile(ascii_pat, re.ASCII)
-    except re.error:
-        return None
+    return None if in_set or groups else "".join(parts)
 
 
 @functools.lru_cache(maxsize=1)
@@ -179,11 +168,22 @@ def _latin1_atom_maps() -> tuple[dict[str, str], dict[str, str]]:
     return set_map, outside_map
 
 
-def _compile_latin1_pattern(pattern: str) -> re.Pattern | None:
-    """Stdlib C ``re`` pattern matching ``pattern`` on Latin-1 (``0..255``) plus non-atom Unicode punctuation."""
-    set_map, outside_map = _latin1_atom_maps()
-    lat1_pat = _translate_atoms(pattern, set_map, outside_map)
-    if lat1_pat is None:
+@functools.lru_cache(maxsize=1)
+def _latin1_case_overlap() -> frozenset[str]:
+    """Latin-1 characters in both upper/modifier and lower/modifier letter classes (e.g. ``ª``, ``º``); excluded from
+    the factored Latin-1 tier so its possessive upper/lower split stays strictly disjoint and bit-exact."""
+    upper = set(regex.findall(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", _LATIN1_SAMPLE))
+    lower = set(regex.findall(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]", _LATIN1_SAMPLE))
+    return frozenset(upper & lower)
+
+
+def _compile_tier_pattern(
+    pattern: str, set_map: dict[str, str], outside_map: dict[str, str]
+) -> re.Pattern | None:
+    """Stdlib C ``re`` pattern for a character-class tier, factoring dual-case word arms when the accompanying
+    punctuation arm guarantees algebraic equivalence."""
+    translated = _translate_atoms(pattern, set_map, outside_map)
+    if translated is None:
         return None
     l_cls = set_map[r"\p{L}"]
     n_cls = set_map[r"\p{N}"]
@@ -191,20 +191,32 @@ def _compile_latin1_pattern(pattern: str) -> re.Pattern | None:
     lo_cls = f"{set_map[r'\p{Ll}']}{set_map[r'\p{Lm}']}{set_map[r'\p{Lo}']}{set_map[r'\p{M}']}"
     s_cls = set_map[r"\s"]
     dual = rf"[^\r\n{l_cls}{n_cls}]?[{u_cls}]*[{lo_cls}]+|[^\r\n{l_cls}{n_cls}]?[{u_cls}]+[{lo_cls}]*"
-    if dual in lat1_pat:
+    punct = rf" ?[^{s_cls}{l_cls}{n_cls}]+[\r\n/]*"
+    if dual in translated and punct in translated:
         factored = (
             rf" (?:[{lo_cls}]++|[{u_cls}]++[{lo_cls}]*+)"
             rf"|[.,](?= )"
             rf"|[{lo_cls}]++|[{u_cls}]++[{lo_cls}]*+"
             rf"|[^\r\n{l_cls}{n_cls}](?:[{lo_cls}]++|[{u_cls}]++[{lo_cls}]*+)"
         )
-        lat1_pat = lat1_pat.replace(dual, factored)
-        lat1_pat = lat1_pat.replace(rf" ?[^{s_cls}{l_cls}{n_cls}]+[\r\n/]*", rf" ?[^{s_cls}{l_cls}{n_cls}]++[\r\n/]*+")
-        lat1_pat = lat1_pat.replace(rf"[{s_cls}]*[\r\n]+", rf"[{s_cls}]*[\r\n]++")
+        translated = translated.replace(dual, factored)
+        translated = translated.replace(punct, rf" ?[^{s_cls}{l_cls}{n_cls}]++[\r\n/]*+")
+        translated = translated.replace(rf"[{s_cls}]*[\r\n]+", rf"[{s_cls}]*[\r\n]++")
     try:
-        return re.compile(lat1_pat, re.ASCII)
+        return re.compile(translated, re.ASCII)
     except re.error:
         return None
+
+
+def _compile_ascii_pattern(pattern: str) -> re.Pattern | None:
+    """Stdlib C ``re`` pattern matching ``pattern`` on ASCII and non-atom Unicode punctuation, or ``None`` if an atom
+    has no ASCII equivalent."""
+    return _compile_tier_pattern(pattern, _ASCII_SET_ATOMS, _ASCII_OUTSIDE_ATOMS)
+
+
+def _compile_latin1_pattern(pattern: str) -> re.Pattern | None:
+    """Stdlib C ``re`` pattern matching ``pattern`` on Latin-1 (``0..255``) plus non-atom Unicode punctuation."""
+    return _compile_tier_pattern(pattern, *_latin1_atom_maps())
 
 
 def _top_level_arms(pattern: str) -> list[str]:
@@ -272,8 +284,8 @@ def _trie_pattern(words: list[str]) -> str:
     return branch(trie)
 
 
-class _PieceIds(dict):
-    """Piece to ids tuple, each miss encoded by ``model`` on the piece's byte-level form."""
+class _PieceCache(dict):
+    """Per-process piece cache backed by a byte-level BPE model; misses translate to byte-level and query the model."""
 
     def __init__(self, model: models.Model, byte_chars: dict[int, str], *, ignore_merges: bool = False) -> None:
         super().__init__()
@@ -281,9 +293,7 @@ class _PieceIds(dict):
         self._byte_chars = byte_chars
         self._token_to_id = model.token_to_id if ignore_merges else None
 
-    def __missing__(self, piece: str) -> tuple[int, ...]:
-        if not piece:
-            return ()
+    def _encode_miss(self, piece: str) -> int | tuple[int, ...]:
         byte_level = (
             piece.translate(self._byte_chars)
             if piece.isascii()
@@ -292,42 +302,34 @@ class _PieceIds(dict):
         if self._token_to_id is not None:
             token_id = self._token_to_id(byte_level)
             if token_id is not None:
-                ids = (token_id,)
-                if len(self) < _MAX_CACHED_PIECES:
-                    self[piece] = ids
-                return ids
-        ids = tuple(token.id for token in self._model.tokenize(byte_level))
+                return token_id
+        return tuple(token.id for token in self._model.tokenize(byte_level))
+
+
+class _PieceIds(_PieceCache):
+    """Piece to ids tuple, each miss encoded by ``model`` on the piece's byte-level form."""
+
+    def __missing__(self, piece: str) -> tuple[int, ...]:
+        if not piece:
+            return ()
+        encoded = self._encode_miss(piece)
+        ids = (encoded,) if type(encoded) is int else encoded
         if len(self) < _MAX_CACHED_PIECES:
             self[piece] = ids
         return ids
 
 
-class _PieceInt32Bytes(dict):
+class _PieceInt32Bytes(_PieceCache):
     """Piece to packed little-endian ``int32`` bytes, enabling zero-copy Arrow buffer assembly via ``b"".join``."""
-
-    def __init__(self, model: models.Model, byte_chars: dict[int, str], *, ignore_merges: bool = False) -> None:
-        super().__init__()
-        self._model = model
-        self._byte_chars = byte_chars
-        self._token_to_id = model.token_to_id if ignore_merges else None
 
     def __missing__(self, piece: str) -> bytes:
         if not piece:
             return b""
-        byte_level = (
-            piece.translate(self._byte_chars)
-            if piece.isascii()
-            else piece.encode().decode("latin-1").translate(self._byte_chars)
-        )
-        if self._token_to_id is not None:
-            token_id = self._token_to_id(byte_level)
-            if token_id is not None:
-                packed = _PACK_INT32(token_id)
-                if len(self) < _MAX_CACHED_PIECES:
-                    self[piece] = packed
-                return packed
-        ids = [token.id for token in self._model.tokenize(byte_level)]
-        packed = struct.pack(f"<{len(ids)}i", *ids) if ids else b""
+        encoded = self._encode_miss(piece)
+        if type(encoded) is int:
+            packed = _PACK_INT32(encoded)
+        else:
+            packed = struct.pack(f"<{len(encoded)}i", *encoded) if encoded else b""
         if len(self) < _MAX_CACHED_PIECES:
             self[piece] = packed
         return packed
@@ -359,80 +361,53 @@ class PieceEncoder:
         self._checked: set[str] = set()
         self._disputed: set[str] = set()
         self._non_ascii_atom_hits: set[str] = set()
-        self._non_lat1_atom_hits: set[str] = set()
+        self._non_lat1_atom_hits: set[str] = set(_latin1_case_overlap())
+
+    def _split_document(self, text: str) -> list[str] | None:
+        """Split ``text`` into pre-tokenizer pieces across ASCII/Latin-1/Unicode tiers, or ``None`` for stock fallback."""
+        if self._added is not None and any(ch in text for ch in self._added_firsts) and self._added.search(text):
+            return None
+        if text.isascii():
+            findall, split = (
+                (self._ascii_findall, self._ascii_split)
+                if self._ascii_findall is not None
+                else (self._uni_findall, self._uni_split)
+            )
+        else:
+            na_chars = set(_NON_ASCII_CHARS(text))
+            if not self.classes_alike(na_chars):
+                return None
+            if self._ascii_findall is not None and self._non_ascii_atom_hits.isdisjoint(na_chars):
+                findall, split = self._ascii_findall, self._ascii_split
+            elif self._lat1_findall is not None and self._non_lat1_atom_hits.isdisjoint(na_chars):
+                findall, split = self._lat1_findall, self._lat1_split
+            else:
+                findall, split = self._uni_findall, self._uni_split
+        pieces = findall(text)
+        if not self._is_total and sum(map(len, pieces)) != len(text):
+            assert split is not None
+            pieces = split(text)
+        return pieces
 
     def encode(self, texts: list[str]) -> list[list[int]]:
         ids: list[list[int] | None] = []
-        stock = []
+        stock: list[int] = []
         piece_get = self._piece_ids.__getitem__
         chain_iter = itertools.chain.from_iterable
-        added_firsts = self._added_firsts
-        n_firsts = len(added_firsts)
-        c0 = added_firsts[0] if n_firsts >= 1 else ""
-        c1 = added_firsts[1] if n_firsts >= 2 else ""
-        added_search = self._added.search if self._added is not None else None
-        ascii_findall = self._ascii_findall
-        ascii_split = self._ascii_split
-        lat1_findall = self._lat1_findall
-        lat1_split = self._lat1_split
-        uni_findall = self._uni_findall
-        uni_split = self._uni_split
-        is_total = self._is_total
-        non_ascii_atom_hits = self._non_ascii_atom_hits
-        non_lat1_atom_hits = self._non_lat1_atom_hits
-        non_ascii_chars = _NON_ASCII_CHARS
-
         for index, text in enumerate(texts):
-            if added_search is not None:
-                if n_firsts == 2:
-                    has_first = c0 in text or c1 in text
-                elif n_firsts == 1:
-                    has_first = c0 in text
-                else:
-                    has_first = any(ch in text for ch in added_firsts)
-                if has_first and added_search(text) is not None:
-                    ids.append(None)
-                    stock.append(index)
-                    continue
-
-            if text.isascii():
-                if ascii_findall is not None:
-                    pieces = ascii_findall(text)
-                    if not is_total and sum(map(len, pieces)) != len(text):
-                        assert ascii_split is not None
-                        pieces = ascii_split(text)
-                else:
-                    pieces = uni_findall(text)
-                    if not is_total and sum(map(len, pieces)) != len(text):
-                        pieces = uni_split(text)
+            pieces = self._split_document(text)
+            if pieces is None:
+                ids.append(None)
+                stock.append(index)
             else:
-                na_chars = set(non_ascii_chars(text))
-                if not self.classes_alike(na_chars):
-                    ids.append(None)
-                    stock.append(index)
-                    continue
-                if ascii_findall is not None and non_ascii_atom_hits.isdisjoint(na_chars):
-                    pieces = ascii_findall(text)
-                    if not is_total and sum(map(len, pieces)) != len(text):
-                        assert ascii_split is not None
-                        pieces = ascii_split(text)
-                elif lat1_findall is not None and non_lat1_atom_hits.isdisjoint(na_chars):
-                    pieces = lat1_findall(text)
-                    if not is_total and sum(map(len, pieces)) != len(text):
-                        assert lat1_split is not None
-                        pieces = lat1_split(text)
-                else:
-                    pieces = uni_findall(text)
-                    if not is_total and sum(map(len, pieces)) != len(text):
-                        pieces = uni_split(text)
-            ids.append(list(chain_iter(map(piece_get, pieces))))
+                ids.append(list(chain_iter(map(piece_get, pieces))))
         if stock:
             encodings = self._backend.encode_batch_fast([texts[index] for index in stock], add_special_tokens=False)
             for index, encoding in zip(stock, encodings, strict=True):
                 ids[index] = encoding.ids
         return ids
 
-    def encode_arrow_int32(self, texts: list[str], eos_id: int) -> pa.Table:
+    def encode_arrow_int32(self, texts: list[str], eos_id: int) -> pa.Table | None:
         """Encode ``texts`` with appended ``eos_id`` directly into a zero-copy ``list<item: int32>`` Arrow table."""
         n_rows = len(texts)
         chunks: list[bytes | None] = [None] * n_rows
@@ -505,18 +480,20 @@ class PieceEncoder:
                 row_ids = encoding.ids
                 chunks[index] = (struct.pack(f"<{len(row_ids)}i", *row_ids) if row_ids else b"") + eos_bytes
 
-        offsets = np.empty(n_rows + 1, dtype=np.int32)
-        offsets[0] = 0
+        offsets64 = np.empty(n_rows + 1, dtype=np.int64)
+        offsets64[0] = 0
         if n_rows:
-            lengths = np.fromiter((len(chunk) >> 2 for chunk in chunks), dtype=np.int32, count=n_rows)
-            np.cumsum(lengths, out=offsets[1:])
+            lengths = np.fromiter((len(chunk) >> 2 for chunk in chunks), dtype=np.int64, count=n_rows)
+            np.cumsum(lengths, out=offsets64[1:])
+            total_tokens = int(offsets64[-1])
+            if total_tokens > _INT32_MAX:
+                return None
             flat_bytes = join_bytes(chunks)
-            total_tokens = int(offsets[-1])
         else:
             flat_bytes = b""
             total_tokens = 0
         values = pa.Array.from_buffers(pa.int32(), total_tokens, [None, pa.py_buffer(flat_bytes)])
-        list_array = pa.ListArray.from_arrays(pa.array(offsets, type=pa.int32()), values)
+        list_array = pa.ListArray.from_arrays(pa.array(offsets64.astype(np.int32, copy=False), type=pa.int32()), values)
         return pa.Table.from_arrays([list_array], names=["input_ids"])
 
     def classes_alike(self, chars: set[str]) -> bool:
@@ -580,10 +557,11 @@ def build_piece_encoder(backend: Tokenizer) -> PieceEncoder | None:
 
 def prepare_piece_encoder(backend: Tokenizer) -> PieceEncoder | None:
     """Build and cache ``backend``'s :class:`PieceEncoder` once per process so forked workers inherit it COW."""
+    vocab_size = backend.get_vocab_size(with_added_tokens=True)
     entry = _encoders.get(id(backend))
-    if entry is None:
+    if entry is None or entry[2] != vocab_size:
         # The entry holds the backend, so its id cannot pass to another tokenizer while the encoder lives.
-        entry = _encoders[id(backend)] = (backend, build_piece_encoder(backend))
+        entry = _encoders[id(backend)] = (backend, build_piece_encoder(backend), vocab_size)
         logger.debug(f"Piece encoder for this process's tokenizer: {'on' if entry[1] else 'off'}")
     return entry[1]
 

@@ -285,5 +285,19 @@ def test_any_other_source_runs_the_block_without_a_child(tmp_path):
         assert not multiprocessing.active_children()
 
 
+def test_parquet_glob_loads_all_matching_files(tmp_path, monkeypatch):
+    """Multi-file Parquet globs fall back to datasets' Parquet builder rather than failing os.stat."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    Dataset.from_dict({"text": ["a", "b"]}).to_parquet(str(tmp_path / "part-0.parquet"))
+    Dataset.from_dict({"text": ["c", "d"]}).to_parquet(str(tmp_path / "part-1.parquet"))
+    loaded = load_dataset_from_source(str(tmp_path / "part-*.parquet"))["train"]
+    assert sorted(loaded["text"]) == ["a", "b", "c", "d"]
+
+
+def test_available_host_ram_respects_cgroup_cap(monkeypatch):
+    monkeypatch.setattr(loading, "_cgroup_available_ram_bytes", lambda: 1024)
+    assert loading._available_host_ram_bytes() == 1024
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
