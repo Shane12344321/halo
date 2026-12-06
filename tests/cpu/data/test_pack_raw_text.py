@@ -6,6 +6,7 @@ from itertools import groupby
 import pyarrow as pa
 import pytest
 from datasets import Dataset, load_from_disk
+from transformers import PreTrainedTokenizerFast
 from trl.data_utils import pack_dataset
 
 from halo.data.pipeline import coordinated_map
@@ -136,6 +137,45 @@ def test_pack_encoder_uses_custom_call_not_forwarded_backend():
     texts, tokenizer, eos = ["<eos>", " ", "two"], ScalarTokenizer(), 1
     expected = [encode_text_document(text, tokenizer, eos, None) for text in texts]
     assert _encode_documents(pa.table({"body": texts}), tokenizer, eos, "body")["input_ids"].to_pylist() == expected
+
+
+def test_empty_zero_row_arrow_split_raises_value_error_not_segfault(tmp_path, monkeypatch):
+    """A 0-row Arrow/Parquet dataset has a 0-chunk ChunkedArray; packing must raise ValueError cleanly."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    empty = Dataset(pa.table({"text": pa.chunked_array([], type=pa.string())}))
+    assert empty.data.column("text").num_chunks == 0
+    config = PreprocessingConfig(model_name_or_path="word-level", mode="text", pack_sequences=True, num_proc=1)
+    with pytest.raises(ValueError, match="Cannot pack"):
+        pack_text_dataset(empty, word_level_tokenizer(["one"]), config, "train")
+
+
+def test_fast_tokenizer_subclass_eligibility_and_existing_output_dir_overwrite(tmp_path, monkeypatch):
+    """Stock PreTrainedTokenizerFast subclasses qualify for batch encoding; overrides stay scalar; re-baking over an
+    existing output_dir falls back cleanly instead of raising FileExistsError."""
+    base = word_level_tokenizer(["one", "two"])
+
+    class InheritedFast(PreTrainedTokenizerFast):
+        pass
+
+    class OverriddenEncodePlus(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            return super()._encode_plus(*args, **kwargs)
+
+    inherited = InheritedFast(tokenizer_object=base.backend_tokenizer, eos_token="<eos>", unk_token="<unk>")
+    overridden = OverriddenEncodePlus(tokenizer_object=base.backend_tokenizer, eos_token="<eos>", unk_token="<unk>")
+    assert packed_text_module._is_stock_fast_tokenizer(inherited) is True
+    assert packed_text_module._is_stock_fast_tokenizer(overridden) is False
+
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    out = tmp_path / "out"
+    ds = Dataset.from_dict({"text": ["one two", "two one"] * 10})
+    config = PreprocessingConfig(
+        model_name_or_path="word-level", mode="text", pack_sequences=True, max_length=8, num_proc=1
+    )
+    preprocess_dataset(ds, inherited, config, output_dir=str(out))
+    preprocess_dataset(ds, inherited, config, output_dir=str(out))
+    reloaded = load_from_disk(str(out / "train"))
+    assert len(reloaded) > 0
 
 
 if __name__ == "__main__":

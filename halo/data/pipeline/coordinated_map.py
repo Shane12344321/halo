@@ -553,7 +553,8 @@ def _pack_in_fork_pool(
                 conn.send_bytes(batch_idx.to_bytes(4, "little") + sub_idx.to_bytes(4, "little"))
             conn.send_bytes(b"")
         except BaseException:
-            conn.send_bytes(_PACK_WORKER_ERROR_SENTINEL.to_bytes(4, "little") + traceback.format_exc().encode())
+            with contextlib.suppress(OSError):
+                conn.send_bytes(_PACK_WORKER_ERROR_SENTINEL.to_bytes(4, "little") + traceback.format_exc().encode())
         finally:
             conn.close()
 
@@ -586,8 +587,17 @@ def _pack_in_fork_pool(
             active.append(parent_conn)
 
         sub_done: dict[int, int] = {}
-        ready_packed: dict[int, pa.Table] = {}
+        ready_packed: dict[int, pa.Table | str] = {}
         next_write = 0
+
+        def _flush_ready(item: pa.Table | str) -> None:
+            if isinstance(item, str):
+                with pa.memory_map(item, "rb") as mapped, pa.ipc.open_stream(mapped) as reader:
+                    _write_packed(reader.read_all())
+                os.unlink(item)
+            else:
+                _write_packed(item)
+
         while active:
             for conn in wait_connections(active):
                 try:
@@ -609,25 +619,22 @@ def _pack_in_fork_pool(
                 sub_done.pop(batch_idx, None)
 
                 part_paths = [os.path.join(sub_dir, f"p_{batch_idx:05d}_{k:02d}.arrow") for k in range(expected_count)]
-                tables: list[pa.Table] = []
-                for part_path in part_paths:
-                    with pa.memory_map(part_path, "rb") as mapped, pa.ipc.open_stream(mapped) as reader:
-                        tables.append(reader.read_all())
                 if subchunk_encode and expected_count > 1:
-                    full_encoded = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
-                    packed = packer(full_encoded, seq_length)
-                    del tables, full_encoded
-                else:
-                    packed = tables[0]
+                    tables: list[pa.Table] = []
+                    for part_path in part_paths:
+                        with pa.memory_map(part_path, "rb") as mapped, pa.ipc.open_stream(mapped) as reader:
+                            tables.append(reader.read_all())
+                        os.unlink(part_path)
+                    packed: pa.Table | str = packer(pa.concat_tables(tables), seq_length)
                     del tables
-                for part_path in part_paths:
-                    os.unlink(part_path)
+                else:
+                    packed = part_paths[0]
 
                 if batch_idx == next_write:
-                    _write_packed(packed)
+                    _flush_ready(packed)
                     next_write += 1
                     while next_write in ready_packed:
-                        _write_packed(ready_packed.pop(next_write))
+                        _flush_ready(ready_packed.pop(next_write))
                         next_write += 1
                 else:
                     ready_packed[batch_idx] = packed

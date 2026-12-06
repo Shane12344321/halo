@@ -102,9 +102,10 @@ def _use_local_tokenizers_backend(config: PreprocessingConfig) -> bool:
             tokenizer_config = json.load(config_file)
     except (OSError, json.JSONDecodeError):
         return False
-    return "auto_map" not in tokenizer_config and tokenizer_config.get("tokenizer_class") in (
-        "TokenizersBackend",
-        "PreTrainedTokenizerFast",
+    return (
+        isinstance(tokenizer_config, dict)
+        and "auto_map" not in tokenizer_config
+        and tokenizer_config.get("tokenizer_class") in ("TokenizersBackend", "PreTrainedTokenizerFast")
     )
 
 

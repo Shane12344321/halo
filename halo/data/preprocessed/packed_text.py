@@ -44,10 +44,20 @@ def supports_text_pack(dataset: Dataset, tokenizer: PreTrainedTokenizer, config:
     )
 
 
+def _is_stock_fast_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether ``tokenizer`` inherits stock ``PreTrainedTokenizerFast`` encoding unmodified (excluding proxies and
+    subclasses overriding ``__call__`` or ``_encode_plus``)."""
+    cls = type(tokenizer)
+    return (
+        issubclass(cls, PreTrainedTokenizerFast)
+        and cls.__call__ is PreTrainedTokenizerFast.__call__
+        and getattr(cls, "_encode_plus", None) is getattr(PreTrainedTokenizerFast, "_encode_plus", None)
+    )
+
+
 def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: int, text_field: str) -> pa.Table:
     texts = batch[text_field].to_pylist()
-    # Only bypass the stock HF call: a proxy exposes the wrapped backend, and subclasses may change the IDs.
-    if type(tokenizer) is PreTrainedTokenizerFast:
+    if _is_stock_fast_tokenizer(tokenizer):
         backend = tokenizer.backend_tokenizer
         backend.no_padding()
         backend.no_truncation()
@@ -68,20 +78,21 @@ def pack_text_dataset(
 ) -> Dataset:
     """Pack accepted documents in logical row order, with each worker encoding its own complete pack batches."""
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
-    if type(tokenizer) is PreTrainedTokenizerFast:
+    if _is_stock_fast_tokenizer(tokenizer):
         prepare_piece_encoder(tokenizer.backend_tokenizer)
     rows = keyed_by_fingerprint(dataset).select_columns(config.text_field)
-    valid = pc.greater(pc.binary_length(rows.data.column(config.text_field)), 0)
-    if rows._indices is not None:
-        valid = pc.take(valid, rows._indices.column(0))
-    accepted = pc.indices_nonzero(valid)
-    if len(accepted) != len(rows):
-        if not len(accepted):
-            raise ValueError(
-                f"Every example in the '{split}' split was dropped during tokenization: "
-                f"{config.text_field!r} contains no nonempty text. Check text_field and the source rows."
-            )
-        rows = rows.select(accepted.to_numpy(), keep_in_memory=True)
+    if len(rows):
+        valid = pc.greater(pc.binary_length(rows.data.column(config.text_field)), 0)
+        if rows._indices is not None:
+            valid = pc.take(valid, rows._indices.column(0))
+        accepted = pc.indices_nonzero(valid)
+        if len(accepted) != len(rows):
+            if not len(accepted):
+                raise ValueError(
+                    f"Every example in the '{split}' split was dropped during tokenization: "
+                    f"{config.text_field!r} contains no nonempty text. Check text_field and the source rows."
+                )
+            rows = rows.select(accepted.to_numpy(), keep_in_memory=True)
     report_rejected_rows(len(dataset), len(rows), f"tokenization of '{split}'")
     encode = functools.partial(
         _encode_documents, tokenizer=tokenizer, eos_id=tokenizer.eos_token_id, text_field=config.text_field

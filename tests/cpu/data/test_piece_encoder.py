@@ -208,5 +208,54 @@ def test_encode_arrow_int32_matches_stock_with_eos_and_guards_bounds(pattern):
     assert encode_arrow_int32(backend, TEXTS, eos_id=_INT32_MAX + 1) is None
 
 
+def test_latin1_case_overlap_ordinals_stay_bit_exact():
+    """Latin-1 ``\\p{Lo}`` chars ``ª``/``º`` sit in both upper and lower classes and must not hit possessive factoring."""
+    ordinal_corpus = [*CORPUS, "©ªBß AªA ªAª 1ªA 2ºB NºA"]
+    backend = Tokenizer(models.BPE(ignore_merges=True))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(MISTRAL_PATTERN), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=700, special_tokens=ADDED, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    backend.train_from_iterator(ordinal_corpus, trainer=trainer)
+    samples = ["©ªBß", "AªA", "ªAª", "1ªA 2ºB NºA", "AºA", "ºAº"]
+    assert encode_ids(backend, samples) == _stock(backend, samples)
+    table = encode_arrow_int32(backend, samples, eos_id=2)
+    assert table is not None
+    assert table["input_ids"].to_pylist() == [row + [2] for row in _stock(backend, samples)]
+
+
+def test_dual_branch_factoring_requires_matching_punct_arm_and_ascii_fold():
+    """Do not inject ``[.,](?= )`` when the punct arm differs, and do not compile non-ASCII ``(?i:...)`` with re.ASCII."""
+    custom_punct = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+        r"[.,] |\p{N}+|\s+|[^\s\p{L}\p{N}]+"
+    )
+    backend = _byte_level_bpe(custom_punct)
+    samples = ["a. b, c.", "Hello. World, test"]
+    assert encode_ids(backend, samples) == _stock(backend, samples)
+    non_ascii_fold = r"(?i:é)1|\p{L}+|\p{N}+|\s+|[^\s\p{L}\p{N}]+"
+    assert _compile_ascii_pattern(non_ascii_fold) is None
+    assert _compile_latin1_pattern(non_ascii_fold) is None
+    fold_backend = _byte_level_bpe(non_ascii_fold)
+    assert encode_ids(fold_backend, ["É1 é1 a1"]) == _stock(fold_backend, ["É1 é1 a1"])
+
+
+def test_prepare_piece_encoder_rebuilds_after_add_tokens():
+    backend = _byte_level_bpe()
+    assert encode_ids(backend, ["hello <NEW_TOK> world"]) == _stock(backend, ["hello <NEW_TOK> world"])
+    backend.add_special_tokens(["<NEW_TOK>"])
+    assert encode_ids(backend, ["hello <NEW_TOK> world"]) == _stock(backend, ["hello <NEW_TOK> world"])
+    table = encode_arrow_int32(backend, ["hello <NEW_TOK> world"], eos_id=2)
+    assert table is not None
+    assert table["input_ids"].to_pylist() == [row + [2] for row in _stock(backend, ["hello <NEW_TOK> world"])]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
