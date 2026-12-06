@@ -2,11 +2,14 @@
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyarrow as pa
 from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+
+from halo.hardware import available_cpu_count
 
 try:
     import awkward as ak
@@ -22,6 +25,8 @@ _MAX_CACHED_ENCODERS = 16
 _MAX_SPECIAL_PROBES = 8
 _SMALL_CHUNK_COMBINE_ROWS = 512
 _SMALL_CHUNK_COMBINE_BYTES = 128 << 20
+_PARALLEL_EOS_MIN_ROWS = 16_384
+_PARALLEL_EOS_MAX_WORKERS = 8
 _EQUIVALENCE_PROBES = (
     "",
     "The quick brown fox jumps over the lazy dog. 12345",
@@ -73,30 +78,11 @@ def _arrow_string_chunk_to_awkward(chunk: pa.Array):
     )
 
 
-def _finalize_token_arrays(
-    offs: np.ndarray, toks: np.ndarray, *, eos_id: int | None, cap: int | None
-) -> list[pa.ListArray]:
-    """Optionally truncate to ``cap``, append ``eos_id``, and wrap into signed-``int32`` ``list<int32>`` chunks."""
-    toks_i32, n_rows = toks.view(np.int32), len(offs) - 1
+def _wrap_int32_list_chunks(offs: np.ndarray, toks_i32: np.ndarray) -> list[pa.ListArray]:
+    """Wrap ``(int64 offsets, int32 values)`` into one or more ``list<item: int32>`` arrays within ``INT32_MAX``."""
+    n_rows = len(offs) - 1
     if n_rows == 0:
         return [pa.ListArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([], type=pa.int32()))]
-    if cap is not None:
-        lengths = offs[1:] - offs[:-1]
-        over = np.flatnonzero(lengths > cap)
-        if len(over):
-            keep = np.ones(len(toks_i32), dtype=np.bool_)
-            for idx in over.tolist():
-                keep[offs[idx] + cap : offs[idx + 1]] = False
-            toks_i32 = toks_i32[keep]
-            offs = np.concatenate(([0], np.cumsum(np.minimum(lengths, cap), dtype=np.int64)))
-    if eos_id is not None:
-        out_offs = offs + np.arange(n_rows + 1, dtype=np.int64)
-        total = int(out_offs[-1])
-        out_toks, mask, eos_pos = np.empty(total, dtype=np.int32), np.ones(total, dtype=np.bool_), out_offs[1:] - 1
-        mask[eos_pos] = False
-        out_toks[mask] = toks_i32
-        out_toks[eos_pos] = eos_id
-        offs, toks_i32 = out_offs, out_toks
     if int(offs[-1]) <= INT32_MAX:
         return [
             pa.ListArray.from_arrays(
@@ -117,6 +103,52 @@ def _finalize_token_arrays(
         )
         start = end
     return chunks
+
+
+def _append_eos_slice(offs: np.ndarray, toks_i32: np.ndarray, eos_id: int) -> list[pa.ListArray]:
+    """Append ``eos_id`` to every row in ``(offs, toks_i32)`` via vectorized boolean scatter."""
+    n_rows = len(offs) - 1
+    out_offs = offs + np.arange(n_rows + 1, dtype=np.int64)
+    total = int(out_offs[-1])
+    out_toks, mask, eos_pos = np.empty(total, dtype=np.int32), np.ones(total, dtype=np.bool_), out_offs[1:] - 1
+    mask[eos_pos] = False
+    out_toks[mask] = toks_i32
+    out_toks[eos_pos] = eos_id
+    return _wrap_int32_list_chunks(out_offs, out_toks)
+
+
+def _finalize_token_arrays(
+    offs: np.ndarray, toks: np.ndarray, *, eos_id: int | None, cap: int | None, parallel: bool | None = False
+) -> list[pa.ListArray]:
+    """Optionally truncate to ``cap``, append ``eos_id``, and wrap into signed-``int32`` ``list<int32>`` chunks."""
+    toks_i32, n_rows = toks.view(np.int32), len(offs) - 1
+    if n_rows == 0:
+        return [pa.ListArray.from_arrays(pa.array([0], type=pa.int32()), pa.array([], type=pa.int32()))]
+    if cap is not None:
+        lengths = offs[1:] - offs[:-1]
+        over = np.flatnonzero(lengths > cap)
+        if len(over):
+            keep = np.ones(len(toks_i32), dtype=np.bool_)
+            for idx in over.tolist():
+                keep[offs[idx] + cap : offs[idx + 1]] = False
+            toks_i32 = toks_i32[keep]
+            offs = np.concatenate(([0], np.cumsum(np.minimum(lengths, cap), dtype=np.int64)))
+    if eos_id is not None:
+        workers = min(_PARALLEL_EOS_MAX_WORKERS, available_cpu_count()) if parallel is not False else 1
+        if workers > 1 and n_rows >= _PARALLEL_EOS_MIN_ROWS:
+            step = (n_rows + workers - 1) // workers
+            slices = [
+                (
+                    offs[s : min(s + step, n_rows) + 1] - offs[s],
+                    toks_i32[int(offs[s]) : int(offs[min(s + step, n_rows)])],
+                )
+                for s in range(0, n_rows, step)
+            ]
+            with ThreadPoolExecutor(max_workers=len(slices)) as pool:
+                nested = list(pool.map(lambda item: _append_eos_slice(item[0], item[1], eos_id), slices))
+            return [chunk for group in nested for chunk in group]
+        return _append_eos_slice(offs, toks_i32, eos_id)
+    return _wrap_int32_list_chunks(offs, toks_i32)
 
 
 def _verify_equivalence(backend: Tokenizer, gt: object) -> bool:
@@ -170,7 +202,11 @@ class BulkEncoder:
             encoded = self._gt.encode_batch(_arrow_string_chunk_to_awkward(chunk), parallel=parallel)
             out_chunks.extend(
                 _finalize_token_arrays(
-                    encoded.layout.offsets.data, encoded.layout.content.data, eos_id=eos_id, cap=cap
+                    encoded.layout.offsets.data,
+                    encoded.layout.content.data,
+                    eos_id=eos_id,
+                    cap=cap,
+                    parallel=parallel,
                 )
             )
         return pa.chunked_array(out_chunks, type=pa.list_(pa.int32()))

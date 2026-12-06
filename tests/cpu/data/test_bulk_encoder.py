@@ -2,11 +2,12 @@
 cases, and falls back cleanly whenever a tokenizer is ineligible or diverges."""
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, load_from_disk
 from datasets.table import InMemoryTable, MemoryMappedTable
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
-from transformers import PreTrainedTokenizerFast
+from transformers import GraniteConfig, PreTrainedTokenizerFast
 from trl.data_utils import pack_dataset
 
 from halo.data.pipeline import bulk_encoder
@@ -18,8 +19,10 @@ from halo.data.pipeline.bulk_encoder import (
 )
 from halo.data.pipeline.coordinated_map import scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
+from halo.data.preprocessed import prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.packed_text import pack_text_dataset
+from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import loading
 from halo.data.sources.loading import load_dataset_from_source
@@ -333,6 +336,87 @@ def test_prefer_in_memory_parquet_skips_arrow_copy_and_respects_ram_budget(tmp_p
     mapped = load_dataset_from_source(str(path), prefer_in_memory_parquet=True)["train"]
     assert isinstance(mapped.data, MemoryMappedTable)
     assert list((tmp_path / "cache").glob("parquet-*.arrow"))
+
+
+def test_direct_local_fast_tokenizer_matches_from_pretrained_and_respects_sidecars(tmp_path):
+    tok = _bpe_fast_tokenizer()
+    tok_dir = tmp_path / "tok"
+    tok.save_pretrained(str(tok_dir))
+    (tok_dir / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+
+    expected = PreTrainedTokenizerFast.from_pretrained(str(tok_dir), trust_remote_code=False)
+    direct = prepare_dataset_tool._load_local_fast_tokenizer(str(tok_dir))
+    assert direct is not None
+    actual, patched = direct
+    assert patched is False
+    assert type(actual) is type(expected)
+    assert actual.backend_tokenizer.to_str() == expected.backend_tokenizer.to_str()
+    assert actual.init_kwargs == expected.init_kwargs
+    assert actual.chat_template == expected.chat_template
+    assert actual.all_special_tokens == expected.all_special_tokens
+    assert (actual.bos_token_id, actual.eos_token_id, actual.pad_token_id) == (
+        expected.bos_token_id,
+        expected.eos_token_id,
+        expected.pad_token_id,
+    )
+
+    # Legacy sidecar falls back to stock from_pretrained.
+    (tok_dir / "added_tokens.json").write_text("{}", encoding="utf-8")
+    assert prepare_dataset_tool._load_local_fast_tokenizer(str(tok_dir)) is None
+
+
+@pytest.mark.parametrize("strategy", ["bfd", "bfd_split", "wrapped"])
+def test_stream_bake_local_parquet_matches_trl_across_nulls_and_batch_boundaries(tmp_path, monkeypatch, strategy):
+    pytest.importorskip("gigatoken")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    # Force multiple streaming batches with nulls/empties crossing the 1,000-row TRL pack boundary.
+    monkeypatch.setattr(prepare_dataset_tool, "_STREAM_PARQUET_BATCH_ROWS", 750)
+    tok = _bpe_fast_tokenizer()
+    model_dir = tmp_path / "model"
+    tok.save_pretrained(str(model_dir))
+    GraniteConfig(
+        vocab_size=len(tok),
+        hidden_size=8,
+        intermediate_size=8,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        eos_token_id=tok.eos_token_id,
+    ).save_pretrained(str(model_dir))
+
+    texts = [None if i % 19 == 0 else ("" if i % 23 == 0 else TEXTS[1 + (i % (len(TEXTS) - 1))]) for i in range(2_417)]
+    sample = tmp_path / "raw.parquet"
+    pq.write_table(pa.table({"id": [str(i) for i in range(len(texts))], "text": pa.array(texts, pa.string())}), sample)
+    out_dir = tmp_path / f"out-{strategy}"
+    args = PrepareDatasetArguments(input=str(sample), output=str(out_dir))
+    config = PreprocessingConfig(
+        model_name_or_path=str(model_dir),
+        mode="text",
+        pack_sequences=True,
+        packing_strategy=strategy,
+        max_length=32,
+        num_proc=2,
+    )
+    run_dataset_preparation(args, config)
+
+    baked = load_from_disk(str(out_dir))["train"]
+    docs = [ids + [tok.eos_token_id] for ids in _stock_ids(tok, [t for t in texts if t])]
+    ref = pack_dataset(Dataset.from_dict({"input_ids": docs}), 32, strategy, map_kwargs={"keep_in_memory": True})
+    assert list(baked["input_ids"]) == list(ref["input_ids"])
+    if strategy != "wrapped":
+        assert list(baked["seq_lengths"]) == list(ref["seq_lengths"])
+
+
+def test_parallel_eos_scatter_matches_serial(monkeypatch):
+    pytest.importorskip("gigatoken")
+    monkeypatch.setattr(bulk_encoder, "_PARALLEL_EOS_MIN_ROWS", 8)
+    tok = _bpe_fast_tokenizer()
+    encoder = prepare_bulk_encoder(tok)
+    assert encoder is not None
+    col = pa.array(TEXTS[1:] * 4, type=pa.string())
+    serial = encoder.encode_arrow(col, eos_id=tok.eos_token_id, parallel=False).to_pylist()
+    parallel = encoder.encode_arrow(col, eos_id=tok.eos_token_id, parallel=None).to_pylist()
+    assert parallel == serial
 
 
 if __name__ == "__main__":

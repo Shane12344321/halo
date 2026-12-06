@@ -310,32 +310,15 @@ def _write_artifact(
     return shard_indices
 
 
-def preprocess_dataset(
-    dataset: Dataset | DatasetDict,
+def finalize_preprocessed_splits(
+    tokenized: dict[str, Dataset],
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
+    eos_token_ids: frozenset[int] | None,
     output_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
-    _reject_unconsumed_image_columns(dataset, config)
-    train_data, test_data = _resolve_baked_splits(dataset)
-
-    # Before tokenizing: training rejects a sharded dataset without a test split; an unsharded one gets a placeholder.
-    if output_dir is not None and config.num_shards > 1 and test_data is None:
-        raise ValueError(
-            f"num_shards={config.num_shards} writes a sharded dataset, which training refuses without a "
-            f"'test' split, and this input has none. Cut one with --test_size, or keep --num_shards at 1 "
-            f"for an unsharded dataset, which trains with a placeholder test split taken from train."
-        )
-
-    # The VLM tokenization takes the processor itself; the metadata needs the tokenizer it wraps.
+    """Assemble ``PreprocessedDatasetMetadata``, write the artifact when ``output_dir`` is set, and return results."""
     tokenizer = resolve_tokenizer(tokenizer_or_processor) if config.is_vlm else tokenizer_or_processor
-    # Before any tokenization pass: the set reads the model config, and an unreadable one would surface only later.
-    eos_token_ids = (
-        resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
-    )
-    splits = {"train": train_data, "test": test_data}
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),
@@ -364,3 +347,32 @@ def preprocess_dataset(
         if shard_indices is not None:
             result["shard_indices"] = shard_indices
     return result
+
+
+def preprocess_dataset(
+    dataset: Dataset | DatasetDict,
+    tokenizer_or_processor: Any,
+    config: PreprocessingConfig,
+    output_dir: str | None = None,
+) -> dict[str, Any]:
+    """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
+    _reject_unconsumed_image_columns(dataset, config)
+    train_data, test_data = _resolve_baked_splits(dataset)
+
+    # Before tokenizing: training rejects a sharded dataset without a test split; an unsharded one gets a placeholder.
+    if output_dir is not None and config.num_shards > 1 and test_data is None:
+        raise ValueError(
+            f"num_shards={config.num_shards} writes a sharded dataset, which training refuses without a "
+            f"'test' split, and this input has none. Cut one with --test_size, or keep --num_shards at 1 "
+            f"for an unsharded dataset, which trains with a placeholder test split taken from train."
+        )
+
+    # The VLM tokenization takes the processor itself; the metadata needs the tokenizer it wraps.
+    tokenizer = resolve_tokenizer(tokenizer_or_processor) if config.is_vlm else tokenizer_or_processor
+    # Before any tokenization pass: the set reads the model config, and an unreadable one would surface only later.
+    eos_token_ids = (
+        resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
+    )
+    splits = {"train": train_data, "test": test_data}
+    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    return finalize_preprocessed_splits(tokenized, tokenizer_or_processor, config, eos_token_ids, output_dir)

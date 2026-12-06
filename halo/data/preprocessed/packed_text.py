@@ -2,7 +2,9 @@
 
 import functools
 import os
+import queue
 import sys
+import threading
 import uuid
 
 import datasets
@@ -31,6 +33,7 @@ from halo.runtime.ranks import is_multi_rank_run
 _is_stock_fast_tokenizer = is_stock_fast_tokenizer
 # Pack batches per bulk Rust encode call (exact multiple of TRL's pack batch size, capping peak RAM on huge corpora).
 _BULK_ENCODE_BATCH_GROUPS = 100
+_STREAM_QUEUE_DEPTH = 16
 
 
 def _is_mapped_source(dataset: Dataset) -> bool:
@@ -80,6 +83,118 @@ def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: i
     return pa.Table.from_arrays([pa.array(ids, type=pa.list_(pa.int64()))], names=["input_ids"])
 
 
+def _filter_nonempty_strings(col: pa.Array) -> pa.Array:
+    """Return non-null, non-empty strings from ``col`` zero-copy when every entry already qualifies."""
+    valid = pc.greater(pc.binary_length(col), 0)
+    if col.null_count == 0 and pc.all(valid).as_py():
+        return col
+    indices = pc.indices_nonzero(valid)
+    return pc.take(col, indices) if len(indices) else col.slice(0, 0)
+
+
+def stream_pack_parquet_batches(
+    parquet_queue: queue.Queue[tuple[pa.Array | None, BaseException | None]],
+    stop_event: threading.Event,
+    encoder: BulkEncoder,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split: str,
+    num_proc: int,
+) -> Dataset:
+    """3-stage streaming raw-text pack: consume Arrow string batches from ``parquet_queue`` aligned to TRL's pack
+    batch boundary, bulk-encode on Rayon threads, and pack+stream to one Arrow cache file on a writer thread."""
+    packer, batch_rows = resolve_pack_strategy(config.packing_strategy)
+    cache_strategy = "wrapped_documents" if config.packing_strategy == "wrapped" else config.packing_strategy
+    cache_file_name = f"scratch-pack-{cache_strategy}-{config.max_length}-{split}-{uuid.uuid4().hex}.arrow"
+    eos_id = tokenizer.eos_token_id
+    parallel = None if num_proc > 1 else False
+
+    def pack_rows(cache_file_name: str, **_kwargs) -> Dataset:
+        enc_q: queue.Queue[pa.Table | None] = queue.Queue(maxsize=_STREAM_QUEUE_DEPTH)
+        writer_result: list[Dataset] = []
+        writer_error: list[BaseException] = []
+
+        def pack_and_write() -> None:
+            try:
+
+                def iter_packed():
+                    while True:
+                        encoded = enc_q.get()
+                        if encoded is None:
+                            break
+                        for start in range(0, encoded.num_rows, batch_rows):
+                            yield packer(encoded.slice(start, batch_rows), config.max_length)
+
+                writer_result.append(save_arrow_tables(iter_packed(), cache_file_name))
+            except BaseException as exc:
+                writer_error.append(exc)
+                stop_event.set()
+
+        writer = threading.Thread(target=pack_and_write, name="pack-write", daemon=True)
+        writer.start()
+        total_input = 0
+        total_accepted = 0
+        carry: list[pa.Array] = []
+        carry_len = 0
+        try:
+            while True:
+                col, reader_err = parquet_queue.get()
+                if reader_err is not None:
+                    raise reader_err
+                if col is None:
+                    break
+                if writer_error:
+                    raise writer_error[0]
+                total_input += len(col)
+                accepted = _filter_nonempty_strings(col)
+                if not len(accepted):
+                    continue
+                total_accepted += len(accepted)
+                carry.append(accepted)
+                carry_len += len(accepted)
+                if carry_len >= batch_rows:
+                    emit_n = (carry_len // batch_rows) * batch_rows
+                    if len(carry) == 1 and carry_len == emit_n:
+                        to_encode: pa.Array | pa.ChunkedArray = carry[0]
+                        carry, carry_len = [], 0
+                    else:
+                        combined = pa.chunked_array(carry)
+                        to_encode = combined.slice(0, emit_n)
+                        rem = combined.slice(emit_n)
+                        carry, carry_len = list(rem.chunks), len(rem)
+                    ids = encoder.encode_arrow(to_encode, eos_id=eos_id, parallel=parallel)
+                    enc_q.put(pa.Table.from_arrays([ids], names=["input_ids"]))
+            if carry_len > 0:
+                ids = encoder.encode_arrow(pa.chunked_array(carry), eos_id=eos_id, parallel=parallel)
+                enc_q.put(pa.Table.from_arrays([ids], names=["input_ids"]))
+            if total_input == 0:
+                raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+            if total_accepted == 0:
+                raise ValueError(
+                    f"Every example in the '{split}' split was dropped during tokenization: "
+                    f"{config.text_field!r} contains no nonempty text. Check text_field and the source rows."
+                )
+        except BaseException:
+            stop_event.set()
+            enc_q.put(None)
+            writer.join()
+            raise
+        enc_q.put(None)
+        writer.join()
+        if writer_error:
+            raise writer_error[0]
+        report_rejected_rows(total_input, total_accepted, f"tokenization of '{split}'")
+        return writer_result[0]
+
+    return coordinated_dataset_operation(
+        pack_rows,
+        dataset=Dataset.from_dict({}),
+        operation_name=f"packing the {split} split",
+        num_proc=1,
+        cache_file_name=cache_file_name,
+    ).with_format(None)
+
+
 def _pack_bulk_text(
     rows: Dataset,
     encoder: BulkEncoder,
@@ -109,11 +224,9 @@ def _pack_bulk_text(
             },
         )
     )
-    eos_id, parallel, superbatch = (
-        tokenizer.eos_token_id,
-        (None if num_proc > 1 else False),
-        batch_rows * _BULK_ENCODE_BATCH_GROUPS,
-    )
+    eos_id = tokenizer.eos_token_id
+    parallel = None if num_proc > 1 else False
+    superbatch = batch_rows * _BULK_ENCODE_BATCH_GROUPS
 
     def pack_rows(cache_file_name: str, load_from_cache_file: bool, **_kwargs) -> Dataset:
         if not len(rows):
