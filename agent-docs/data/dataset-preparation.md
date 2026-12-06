@@ -266,8 +266,9 @@ A second run to an output exits before the input loads while another bakes it wi
 serialized.
 
 For a packed raw-text bake that appends EOS, each nonempty string contributes a document. On a plain string
-column the bake skips null and empty strings. The workers encode and pack whole batches of accepted documents
-without writing unpacked tokens or attention masks to disk. On this path, a local Parquet input whose
+column the bake skips null and empty strings. The workers encode and pack whole early batches of accepted documents
+without writing unpacked tokens or attention masks to disk; the last window splits encoding into sub-chunks so the
+tail finishes evenly. On this path, a local Parquet input whose
 uncompressed size is at most a quarter of available host RAM is decoded directly while the tokenizer loads.
 Larger or ineligible inputs are streamed to the memory-mapped Arrow copy. With multiple workers, the source
 must be memory-mapped except on Linux, where forked pack workers inherit an in-memory source copy-on-write.
@@ -289,8 +290,8 @@ A map's callable is pickled once per map, not per worker task (`_PickledOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
+The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so batch packing can
+move between whole-batch workers and the parent's tail assembly without changing rows at any worker count. Packed rows store no
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
