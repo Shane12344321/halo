@@ -15,8 +15,6 @@ from halo.models.families.muse_glimmer import (
 from halo.models.gradient_checkpointing import patch_layer_forward
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
-pytestmark = pytest.mark.cpu
-
 
 def _restore_upstream_norms():
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerRMSNorm, UPSTREAM_RMS_NORM_FORWARD)
