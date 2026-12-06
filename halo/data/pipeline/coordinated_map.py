@@ -6,15 +6,11 @@ import functools
 import inspect
 import json
 import logging
-import multiprocessing
 import os
 import shutil
-import sys
-import traceback
 import types
 import uuid
 from collections.abc import Callable, Iterable
-from multiprocessing.connection import wait as wait_connections
 from typing import Any
 
 import datasets
@@ -44,7 +40,7 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process, is_multi_rank_run
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +56,6 @@ _TRL_PACKERS = {
     "bfd_split": functools.partial(pack_bfd, on_seq_length_overflow="split"),
     "wrapped": pack_wrapped,
 }
-
-# Sentinel prefix on a pack worker's pipe indicating a raised exception traceback rather than a batch index.
-_PACK_WORKER_ERROR_SENTINEL = 0xFFFFFFFF
-# Sub-chunks per 1,000-row encode batch in the tail window: whole batches pack inside their worker early,
-# while finer tail sub-chunks keep live encodings cache-resident and narrow worker stragglers.
-_PACK_ENCODE_TAIL_SUBCHUNKS = 8
-_PACK_SUBCHUNK_MIN_ROWS = 64
 
 
 def dataset_num_proc_override() -> int | None:
@@ -515,207 +504,11 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _build_pack_tasks(
-    num_rows: int, num_workers: int, subchunk_encode: bool
-) -> tuple[list[tuple[int, int, int, int]], list[int]]:
-    """In-order ``(batch_idx, sub_idx, start, end)`` tasks plus each batch's sub-chunk count. When encoding is fused,
-    early batches stay whole so their worker packs them too; the tail splits finer so workers finish together."""
-    num_batches = (num_rows + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS
-    tail_start = max(0, num_batches - max(1, num_workers // 2))
-    tasks: list[tuple[int, int, int, int]] = []
-    batch_sub_counts: list[int] = []
-    for batch_idx in range(num_batches):
-        b_start = batch_idx * _PACK_BATCH_ROWS
-        b_end = min(b_start + _PACK_BATCH_ROWS, num_rows)
-        b_len = b_end - b_start
-        if subchunk_encode and b_len >= _PACK_SUBCHUNK_MIN_ROWS and batch_idx >= tail_start:
-            n_sub = min(_PACK_ENCODE_TAIL_SUBCHUNKS, b_len)
-        else:
-            n_sub = 1
-        step = (b_len + n_sub - 1) // n_sub
-        count = 0
-        for sub_idx in range(n_sub):
-            cs = b_start + sub_idx * step
-            ce = min(cs + step, b_end)
-            if cs < ce:
-                tasks.append((batch_idx, count, cs, ce))
-                count += 1
-        batch_sub_counts.append(count)
-    return tasks, batch_sub_counts
-
-
-def _pack_in_fork_pool(
-    documents: Dataset,
-    seq_length: int,
-    strategy: str,
-    encode_batch: Callable[[pa.Table], pa.Table] | None,
-    num_workers: int,
-    cache_path: str,
-    load_from_cache_file: bool,
-) -> Dataset:
-    """Dynamic work-stealing fork pool that inherits ``encode_batch`` COW without pickling, stages sub-chunk Arrow IPC
-    files directly on disk (avoiding multi-hundred-MB Unix pipe copies), and streams packed batches in order into one
-    Arrow cache file while workers compute."""
-    if load_from_cache_file and datasets.is_caching_enabled() and os.path.exists(cache_path):
-        return Dataset.from_file(cache_path)
-
-    subchunk_encode = encode_batch is not None
-    tasks, batch_sub_counts = _build_pack_tasks(len(documents), num_workers, subchunk_encode=subchunk_encode)
-    num_batches = len(batch_sub_counts)
-    num_tasks = len(tasks)
-    arrow_rows = documents.with_format("arrow")
-    packer = _TRL_PACKERS[strategy]
-    sub_dir = f"{cache_path}.parts-{os.getpid()}"
-    os.makedirs(sub_dir, exist_ok=True)
-    ctx = multiprocessing.get_context("fork")
-    counter = ctx.Value("i", 0)
-
-    def _worker(conn) -> None:
-        try:
-            while True:
-                with counter.get_lock():
-                    slot = counter.value
-                    if slot >= num_tasks:
-                        break
-                    counter.value = slot + 1
-                batch_idx, sub_idx, start, end = tasks[slot]
-                batch = arrow_rows[start:end]
-                out_table = encode_batch(batch) if encode_batch is not None else packer(batch, seq_length)
-                if encode_batch is not None and batch_sub_counts[batch_idx] == 1:
-                    out_table = packer(out_table, seq_length)
-                part_path = os.path.join(sub_dir, f"p_{batch_idx:05d}_{sub_idx:02d}.arrow")
-                with pa.OSFile(part_path, "wb") as sink, pa.ipc.new_stream(sink, out_table.schema) as stream_writer:
-                    stream_writer.write_table(out_table)
-                conn.send_bytes(batch_idx.to_bytes(4, "little") + sub_idx.to_bytes(4, "little"))
-            conn.send_bytes(b"")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                conn.send_bytes(_PACK_WORKER_ERROR_SENTINEL.to_bytes(4, "little") + traceback.format_exc().encode())
-        finally:
-            conn.close()
-
-    tmp_path = f"{cache_path}.tmp-{os.getpid()}"
-    procs = []
-    active = []
-    out_sink: pa.OSFile | None = None
-    out_stream: pa.ipc.RecordBatchStreamWriter | None = None
-    hf_meta: dict[bytes, bytes] | None = None
-    promoted = False
-
-    def _write_packed(table: pa.Table) -> None:
-        nonlocal out_sink, out_stream, hf_meta
-        if out_stream is None:
-            features = Features.from_arrow_schema(table.schema)
-            hf_meta = {b"huggingface": json.dumps({"info": {"features": features.to_dict()}}).encode("utf-8")}
-            schema = table.schema.with_metadata(hf_meta)
-            out_sink = pa.OSFile(tmp_path, "wb")
-            out_stream = pa.ipc.new_stream(out_sink, schema)
-        assert hf_meta is not None
-        out_stream.write_table(table.replace_schema_metadata(hf_meta))
-
-    try:
-        for _ in range(num_workers):
-            parent_conn, child_conn = ctx.Pipe(duplex=False)
-            proc = ctx.Process(target=_worker, args=(child_conn,))
-            proc.start()
-            child_conn.close()
-            procs.append(proc)
-            active.append(parent_conn)
-
-        sub_done: dict[int, int] = {}
-        ready_packed: dict[int, pa.Table | str] = {}
-        next_write = 0
-
-        def _flush_ready(item: pa.Table | str) -> None:
-            if isinstance(item, str):
-                with pa.memory_map(item, "rb") as mapped, pa.ipc.open_stream(mapped) as reader:
-                    _write_packed(reader.read_all())
-                os.unlink(item)
-            else:
-                _write_packed(item)
-
-        while active:
-            for conn in wait_connections(active):
-                try:
-                    msg = conn.recv_bytes()
-                except EOFError as exc:
-                    raise RuntimeError("Pack worker exited unexpectedly without completing its work.") from exc
-                if not msg:
-                    conn.close()
-                    active.remove(conn)
-                    continue
-                batch_idx = int.from_bytes(msg[:4], "little")
-                if batch_idx == _PACK_WORKER_ERROR_SENTINEL:
-                    raise RuntimeError(f"Pack worker failed:\n{msg[4:].decode()}")
-                done_count = sub_done.get(batch_idx, 0) + 1
-                expected_count = batch_sub_counts[batch_idx]
-                if done_count < expected_count:
-                    sub_done[batch_idx] = done_count
-                    continue
-                sub_done.pop(batch_idx, None)
-
-                part_paths = [os.path.join(sub_dir, f"p_{batch_idx:05d}_{k:02d}.arrow") for k in range(expected_count)]
-                if subchunk_encode and expected_count > 1:
-                    tables: list[pa.Table] = []
-                    for part_path in part_paths:
-                        with pa.memory_map(part_path, "rb") as mapped, pa.ipc.open_stream(mapped) as reader:
-                            tables.append(reader.read_all())
-                        os.unlink(part_path)
-                    packed: pa.Table | str = packer(pa.concat_tables(tables), seq_length)
-                    del tables
-                else:
-                    packed = part_paths[0]
-
-                if batch_idx == next_write:
-                    _flush_ready(packed)
-                    next_write += 1
-                    while next_write in ready_packed:
-                        _flush_ready(ready_packed.pop(next_write))
-                        next_write += 1
-                else:
-                    ready_packed[batch_idx] = packed
-
-        if next_write != num_batches:
-            raise RuntimeError(f"Pack pool wrote {next_write}/{num_batches} batches before all workers exited.")
-        for proc in procs:
-            proc.join()
-        failed = [proc.exitcode for proc in procs if proc.exitcode != 0]
-        if failed:
-            raise RuntimeError(f"Pack worker(s) exited with non-zero status: {failed}.")
-        assert out_stream is not None and out_sink is not None
-        out_stream.close()
-        out_stream = None
-        out_sink.close()
-        out_sink = None
-        os.replace(tmp_path, cache_path)
-        promoted = True
-    finally:
-        for conn in active:
-            conn.close()
-        for proc in procs:
-            if proc.is_alive():
-                proc.terminate()
-            proc.join()
-        if out_stream is not None:
-            out_stream.close()
-        if out_sink is not None:
-            out_sink.close()
-        if not promoted and os.path.exists(tmp_path):
-            with contextlib.suppress(OSError):
-                os.remove(tmp_path)
-        shutil.rmtree(sub_dir, ignore_errors=True)
-
-    return Dataset.from_file(cache_path)
-
-
-def _pack_batches(
-    batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str, encode_batch: Callable | None
-) -> pa.Table:
+def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
     """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    batches = (rows[start : start + _PACK_BATCH_ROWS] for start in starts)
-    return pa.concat_tables([packer(encode_batch(batch) if encode_batch else batch, seq_length) for batch in batches])
+    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
 def coordinated_pack(
@@ -724,63 +517,29 @@ def coordinated_pack(
     strategy: str = "bfd",
     split: str = "train",
     num_proc: int = DATASET_NUM_PROC,
-    *,
-    encode_batch: Callable[[pa.Table], pa.Table] | None = None,
 ) -> Dataset:
     """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse. Workers pack whole
     batches, so rows match TRL's single-process pack at any worker count. The packed rows carry no ``attention_mask``:
-    the packing collator builds its own and drops it. ``encode_batch`` tokenizes a batch of already accepted documents
-    in its pack worker, without caching the unpacked tokens."""
+    the packing collator builds its own and drops it."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
+    documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
-    documents = (
-        dataset
-        if encode_batch is not None
-        else (dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset)
-    )
-    if _scratch_cache_dir is not None:
-        cache_file_name = f"scratch-pack-{cache_strategy}-{seq_length}-{split}-{uuid.uuid4().hex}.arrow"
-    elif encode_batch is None:
-        cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    else:
-        cache_file_name = map_cache_file_name(
-            "encode_pack",
-            encode_batch,
-            documents,
-            split,
-            {"strategy": cache_strategy, "seq_length": seq_length, "selection": documents._fingerprint},
-        )
+    cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    num_batches = (len(dataset) + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS
-    num_proc = max(1, min(num_proc, num_batches))  # no idle worker, and no datasets warning about one
-    use_fork_pool = _maps_in_workers(num_proc) and sys.platform == "linux" and not is_multi_rank_run()
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
+    pack: Callable = functools.partial(
+        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
+    )
+    if _maps_in_workers(num_proc):
+        pack = _PickledOnceCallable(pack, None, cache_file_name)
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        if use_fork_pool and _maps_in_workers(operation_kwargs["num_proc"]):
-            return _pack_in_fork_pool(
-                documents,
-                seq_length,
-                strategy,
-                encode_batch,
-                operation_kwargs["num_proc"],
-                operation_kwargs["cache_file_name"],
-                operation_kwargs["load_from_cache_file"],
-            )
-        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-        pack: Callable = functools.partial(
-            _pack_batches,
-            rows=documents.with_format("arrow"),
-            seq_length=seq_length,
-            strategy=strategy,
-            encode_batch=encode_batch,
-        )
-        if _maps_in_workers(operation_kwargs["num_proc"]):
-            pack = _PickledOnceCallable(pack, None, cache_file_name)
         return batch_starts.with_format("arrow").map(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
         )
@@ -788,8 +547,6 @@ def coordinated_pack(
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
-    if encode_batch is not None:
-        return packed.with_format(None)
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]

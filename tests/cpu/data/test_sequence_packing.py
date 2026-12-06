@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Equivalence and edge-case tests for fast sequence packing, fork-pool packing and hardlink artifact writing."""
+"""Equivalence and edge-case tests for fast sequence packing and hardlink artifact writing."""
 
 from __future__ import annotations
 
@@ -13,13 +13,7 @@ import pytest
 from datasets import Dataset, load_from_disk
 from trl.data_utils import _pack_bfd, _pack_wrapped, pack_dataset
 
-from halo.data.pipeline.coordinated_map import (
-    _PACK_BATCH_ROWS,
-    _PACK_ENCODE_TAIL_SUBCHUNKS,
-    _build_pack_tasks,
-    coordinated_pack,
-    scratch_dataset_maps,
-)
+from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.sequence_packing import (
     _FLAT_BITMASK_MAX_SEQ_LENGTH,
     _assign_bfd_bins_block,
@@ -166,57 +160,6 @@ def test_pack_validation_errors():
         pack_bfd(pa.table({"input_ids": [[1]]}), 8, on_seq_length_overflow="drop")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="positive"):
         pack_bfd(pa.table({"input_ids": [[1]]}), 0)
-
-
-def test_build_pack_tasks_partitions_rows_with_tapered_tail():
-    num_rows = 10 * _PACK_BATCH_ROWS + 37
-    tasks, counts = _build_pack_tasks(num_rows, num_workers=8, subchunk_encode=True)
-    assert len(counts) == 11
-    # Early batches stay whole for in-worker packing, the final window sub-chunks, and the tiny tail stays 1.
-    assert counts[:7] == [1] * 7
-    assert counts[7:10] == [_PACK_ENCODE_TAIL_SUBCHUNKS] * 3
-    assert counts[10] == 1
-    covered = []
-    for batch_idx, _sub_idx, start, end in tasks:
-        assert batch_idx * _PACK_BATCH_ROWS <= start < end <= min((batch_idx + 1) * _PACK_BATCH_ROWS, num_rows)
-        covered.extend(range(start, end))
-    assert covered == list(range(num_rows))
-
-    no_sub_tasks, no_sub_counts = _build_pack_tasks(num_rows, num_workers=8, subchunk_encode=False)
-    assert no_sub_counts == [1] * 11
-    assert len(no_sub_tasks) == 11
-
-
-def test_subchunk_encode_pack_matches_single_process_across_batch_boundaries(tmp_path, monkeypatch):
-    rng = np.random.default_rng(123)
-    num_rows = 2 * _PACK_BATCH_ROWS + 507
-    texts = [" ".join(str(x) for x in rng.integers(1, 50, size=int(n))) for n in rng.integers(1, 35, size=num_rows)]
-    ds = Dataset.from_dict({"text": texts})
-
-    def _encode(batch: pa.Table) -> pa.Table:
-        rows = [[int(tok) for tok in text.split()] + [99] for text in batch["text"].to_pylist()]
-        return pa.Table.from_arrays([pa.array(rows, type=pa.list_(pa.int64()))], names=["input_ids"])
-
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_1"))
-    single = coordinated_pack(ds, seq_length=64, strategy="bfd", num_proc=1, encode_batch=_encode)
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_4"))
-    multi = coordinated_pack(ds, seq_length=64, strategy="bfd", num_proc=4, encode_batch=_encode)
-    assert multi.with_format(None)[:] == single.with_format(None)[:]
-    assert not list((tmp_path / "cache_4").glob("*.parts-*"))
-    assert not list((tmp_path / "cache_4").glob("*.tmp-*"))
-
-
-def test_fork_pool_propagates_worker_exception_and_cleans_tmp(tmp_path, monkeypatch):
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
-    ds = Dataset.from_dict({"text": ["hello"] * 2_005})
-
-    def _failing_encode(_batch: pa.Table) -> pa.Table:
-        raise ValueError("synthetic encode failure")
-
-    with pytest.raises(RuntimeError, match="synthetic encode failure"):
-        coordinated_pack(ds, seq_length=16, strategy="bfd", num_proc=2, encode_batch=_failing_encode)
-    assert not list((tmp_path / "cache").glob("*.tmp-*"))
-    assert not list((tmp_path / "cache").glob("*.parts-*"))
 
 
 def test_scratch_dataset_maps_pack_matches_trl_without_leaking_files(tmp_path, monkeypatch):

@@ -152,14 +152,6 @@ def build_chat_row_processor(
     return process_row
 
 
-def encode_text_document(text: str, tokenizer: PreTrainedTokenizer, eos_id: int | None, cap: int | None) -> list[int]:
-    """Tokenize without model-added specials; ``cap`` leaves room for the optional document terminator."""
-    ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-    if cap is not None and len(ids) > cap:
-        ids = ids[:cap]
-    return ids + [eos_id] if eos_id is not None else ids
-
-
 def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -170,14 +162,21 @@ def build_text_row_processor(
     """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
     rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
     keeps it, ``bfd`` drops it)."""
-    eos_id = tokenizer.eos_token_id if append_eos else None
-    cap = max_length - int(eos_id is not None) if truncate else None
+    eos_id = tokenizer.eos_token_id
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         text = row.get(text_field)
         if not isinstance(text, str) or not text:
             return build_rejection_row()
-        ids = encode_text_document(text, tokenizer, eos_id, cap)
+        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        add_eos = append_eos and eos_id is not None
+        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+        if truncate:
+            cap = max_length - 1 if add_eos else max_length
+            if len(ids) > cap:
+                ids = ids[:cap]
+        if add_eos:
+            ids = ids + [eos_id]
         return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
     return process_row

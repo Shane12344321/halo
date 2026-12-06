@@ -4,7 +4,6 @@ bakes into a sibling and swaps it in, and the Hub path clears it first and uploa
 before the input loads and outlives a failed upload; one output takes one bake at a time. CLI defaults match
 training's, and tokenizer overrides reach ``PreprocessingConfig``."""
 
-import contextlib
 import os
 import re
 import sys
@@ -69,15 +68,7 @@ def _stub_main(monkeypatch, tmp_path, output: str, preprocess, overwrite: bool =
         allow_cross_document_linear_attention=False,
     )
     config = types.SimpleNamespace(
-        pack_sequences=False,
-        is_vlm=False,
-        mode="chat",
-        append_eos=False,
-        text_field="text",
-        model_name_or_path="model",
-        max_length=8,
-        num_shards=1,
-        num_proc=1,
+        pack_sequences=False, is_vlm=False, model_name_or_path="model", max_length=8, num_shards=1
     )
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets_cache"))
     monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
@@ -294,28 +285,6 @@ def _bake_into(output_dir, **kwargs):
     return {
         "metadata": types.SimpleNamespace(total_train_examples=1, total_test_examples=0, num_shards=1, packed=False)
     }
-
-
-def test_the_tokenizer_loads_while_the_inputs_copy_is_written_and_the_input_loads_after(tmp_path, monkeypatch):
-    """The input loads once its copy is published, so it maps the copy instead of writing a second one."""
-    events = []
-
-    @contextlib.contextmanager
-    def copy_in_child(source):
-        events.append(f"copy {source}")
-        yield
-        events.append("copied")
-
-    _stub_main(monkeypatch, tmp_path, str(tmp_path / "out"), _bake_into)
-    monkeypatch.setattr(prepare_dataset_tool, "local_parquet_copy_in_child", copy_in_child)
-    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda config: events.append("tokenizer"))
-    monkeypatch.setattr(
-        prepare_dataset_tool, "load_input_dataset", lambda args: events.append("input") or DatasetDict()
-    )
-
-    prepare_dataset.main()
-
-    assert events == ["copy in", "tokenizer", "copied", "input"]
 
 
 def test_an_existing_remote_output_is_refused_before_the_input_loads(tmp_path, monkeypatch):

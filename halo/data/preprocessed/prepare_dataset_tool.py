@@ -44,12 +44,7 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.packed_text import stream_pack_parquet_batches
 from halo.data.preprocessed.preparation import finalize_preprocessed_splits, preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
-from halo.data.sources.loading import (
-    load_dataset_from_source,
-    local_parquet_copy_in_child,
-    local_parquet_table_in_thread,
-    split_train_test,
-)
+from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import (
     EVAL_SPLIT_NAMES,
     METADATA_FILE,
@@ -104,14 +99,6 @@ def bake_num_proc() -> int:
     the training default's share and cap would idle most of a large one."""
     override = dataset_num_proc_override()
     return override if override is not None else max(1, available_cpu_count() - _BAKE_RESERVED_CPUS)
-
-
-def _use_threaded_local_parquet(config: PreprocessingConfig) -> bool:
-    """Whether a local input can take the in-memory raw-text path without being pickled to map workers."""
-    workers = resolve_map_num_proc(config.num_proc)
-    return (
-        not config.is_vlm and config.mode == "text" and config.append_eos and (workers == 1 or sys.platform == "linux")
-    )
 
 
 def _use_local_tokenizers_backend(config: PreprocessingConfig) -> bool:
@@ -328,14 +315,12 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def load_input_dataset(args: PrepareDatasetArguments, *, local_parquet_table: pa.Table | None = None) -> DatasetDict:
+def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
     dataset = load_dataset_from_source(
-        args.input,
-        local_parquet_table=local_parquet_table,
-        prefer_in_memory_parquet=local_parquet_table is None and sys.platform == "linux" and not is_multi_rank_run(),
+        args.input, prefer_in_memory_parquet=sys.platform == "linux" and not is_multi_rank_run()
     )
 
     if isinstance(dataset, Dataset):
@@ -483,14 +468,14 @@ def bake_scratch_path(destination: str) -> str:
 
 
 def _can_stream_local_parquet(args: PrepareDatasetArguments, config: PreprocessingConfig) -> str | None:
-    """Return the local ``.parquet`` path if it qualifies for 3-stage streaming raw-text packing, else ``None``."""
+    """Return the local ``.parquet`` path if it qualifies for 4-stage streaming raw-text packing, else ``None``."""
     if (
         getattr(args, "test_size", None) is not None
         or config.is_vlm
-        or config.mode != "text"
+        or getattr(config, "mode", None) != "text"
         or not config.pack_sequences
-        or not config.append_eos
-        or config.tokenizer_backend != "hf"
+        or not getattr(config, "append_eos", False)
+        or getattr(config, "tokenizer_backend", "hf") != "hf"
         or config.num_shards != 1
         or is_multi_rank_run()
     ):
@@ -680,19 +665,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 publish_remote_output(staged, output_type, output_key, args)
             logger.info("Done!")
             return
-        if _use_threaded_local_parquet(config):
-            input_warmup = local_parquet_table_in_thread(args.input, config.text_field)
-        else:
-            input_warmup = local_parquet_copy_in_child(args.input)
-        with input_warmup as parquet_read:
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            if not config.is_vlm and config.mode == "text" and config.tokenizer_backend == "hf":
-                prepare_bulk_encoder(tokenizer_or_processor)
-        preloaded_table = getattr(parquet_read, "table", None)
-        if preloaded_table is None:
-            dataset = load_input_dataset(args)
-        else:
-            dataset = load_input_dataset(args, local_parquet_table=preloaded_table)
+        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+        dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
