@@ -63,9 +63,8 @@ _TRL_PACKERS = {
 
 # Sentinel prefix on a pack worker's pipe indicating a raised exception traceback rather than a batch index.
 _PACK_WORKER_ERROR_SENTINEL = 0xFFFFFFFF
-# Sub-chunks per 1,000-row encode batch in the tapering windows: whole batches pack inside their worker early,
+# Sub-chunks per 1,000-row encode batch in the tail window: whole batches pack inside their worker early,
 # while finer tail sub-chunks keep live encodings cache-resident and narrow worker stragglers.
-_PACK_ENCODE_SUBCHUNKS = 4
 _PACK_ENCODE_TAIL_SUBCHUNKS = 8
 _PACK_SUBCHUNK_MIN_ROWS = 64
 
@@ -484,9 +483,8 @@ def _build_pack_tasks(
     num_rows: int, num_workers: int, subchunk_encode: bool
 ) -> tuple[list[tuple[int, int, int, int]], list[int]]:
     """In-order ``(batch_idx, sub_idx, start, end)`` tasks plus each batch's sub-chunk count. When encoding is fused,
-    early batches stay whole so their worker packs them too; the middle and tail split finer so workers finish together."""
+    early batches stay whole so their worker packs them too; the tail splits finer so workers finish together."""
     num_batches = (num_rows + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS
-    middle_start = max(0, num_batches - max(1, num_workers))
     tail_start = max(0, num_batches - max(1, num_workers // 2))
     tasks: list[tuple[int, int, int, int]] = []
     batch_sub_counts: list[int] = []
@@ -494,9 +492,8 @@ def _build_pack_tasks(
         b_start = batch_idx * _PACK_BATCH_ROWS
         b_end = min(b_start + _PACK_BATCH_ROWS, num_rows)
         b_len = b_end - b_start
-        if subchunk_encode and b_len >= _PACK_SUBCHUNK_MIN_ROWS and batch_idx >= middle_start:
-            n_sub = _PACK_ENCODE_TAIL_SUBCHUNKS if batch_idx >= tail_start else _PACK_ENCODE_SUBCHUNKS
-            n_sub = min(n_sub, b_len)
+        if subchunk_encode and b_len >= _PACK_SUBCHUNK_MIN_ROWS and batch_idx >= tail_start:
+            n_sub = min(_PACK_ENCODE_TAIL_SUBCHUNKS, b_len)
         else:
             n_sub = 1
         step = (b_len + n_sub - 1) // n_sub

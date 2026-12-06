@@ -15,7 +15,6 @@ from trl.data_utils import _pack_bfd, _pack_wrapped, pack_dataset
 
 from halo.data.pipeline.coordinated_map import (
     _PACK_BATCH_ROWS,
-    _PACK_ENCODE_SUBCHUNKS,
     _PACK_ENCODE_TAIL_SUBCHUNKS,
     _build_pack_tasks,
     coordinated_pack,
@@ -173,9 +172,8 @@ def test_build_pack_tasks_partitions_rows_with_tapered_tail():
     num_rows = 10 * _PACK_BATCH_ROWS + 37
     tasks, counts = _build_pack_tasks(num_rows, num_workers=8, subchunk_encode=True)
     assert len(counts) == 11
-    # Early batches stay whole for in-worker packing, then taper through the middle and tail windows; tiny tail stays 1.
-    assert counts[:3] == [1] * 3
-    assert counts[3:7] == [_PACK_ENCODE_SUBCHUNKS] * 4
+    # Early batches stay whole for in-worker packing, the final window sub-chunks, and the tiny tail stays 1.
+    assert counts[:7] == [1] * 7
     assert counts[7:10] == [_PACK_ENCODE_TAIL_SUBCHUNKS] * 3
     assert counts[10] == 1
     covered = []
