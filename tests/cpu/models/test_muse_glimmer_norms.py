@@ -6,7 +6,7 @@ import pytest
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.kernels.centered_rms_norm import centered_rms_norm, centered_rms_norm_eager
+from halo.kernels.centered_rms_norm import centered_rms_norm
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
     UPSTREAM_RMS_NORM_FORWARD,
@@ -26,6 +26,9 @@ def _restore_upstream_norms():
 def test_muse_glimmer_rms_norm_matches_upstream(with_scale: bool, dtype: torch.dtype):
     torch.manual_seed(0)
     norm = modeling_muse_glimmer.MuseGlimmerRMSNorm(dim=64, eps=1e-6, with_scale=with_scale).to(dtype)
+    if with_scale:
+        with torch.no_grad():
+            norm.weight.copy_(torch.randn_like(norm.weight))
     x_ref = torch.randn(2, 5, 64, dtype=dtype, requires_grad=True)
     x_opt = x_ref.detach().clone().requires_grad_(True)
     grad_out = torch.randn_like(x_ref)
@@ -56,23 +59,44 @@ def test_muse_glimmer_rms_norm_matches_upstream(with_scale: bool, dtype: torch.d
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_centered_rms_norm_matches_upstream(grad_weight: bool, dtype: torch.dtype):
     torch.manual_seed(1)
+    norm = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm(dim=128, eps=1e-6).to(dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn_like(norm.weight))
+    norm.weight.requires_grad_(grad_weight)
     x_ref = torch.randn(2, 7, 128, dtype=dtype, requires_grad=True)
-    w_ref = torch.randn(128, dtype=dtype, requires_grad=grad_weight)
     x_opt = x_ref.detach().clone().requires_grad_(True)
-    w_opt = w_ref.detach().clone().requires_grad_(grad_weight)
     grad_out = torch.randn_like(x_ref)
 
-    ref_out = centered_rms_norm_eager(x_ref, w_ref, 1e-6)
-    ref_out.backward(grad_out)
+    try:
+        _restore_upstream_norms()
+        ref_out = norm(x_ref)
+        ref_out.backward(grad_out)
+        ref_dx = x_ref.grad.clone()
+        ref_dw = norm.weight.grad.clone() if grad_weight else None
 
-    opt_out = centered_rms_norm(x_opt, w_opt, 1e-6)
-    opt_out.backward(grad_out)
+        norm.weight.grad = None
+        apply_muse_glimmer_patches()
+        opt_out = norm(x_opt)
+        opt_out.backward(grad_out)
 
-    atol = 1e-5 if dtype == torch.float32 else 2e-2
-    torch.testing.assert_close(opt_out, ref_out, atol=atol, rtol=atol)
-    torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=atol, rtol=atol)
-    if grad_weight:
-        torch.testing.assert_close(w_opt.grad, w_ref.grad, atol=atol, rtol=atol)
+        atol = 1e-5 if dtype == torch.float32 else 2e-2
+        torch.testing.assert_close(opt_out, ref_out, atol=atol, rtol=atol)
+        torch.testing.assert_close(x_opt.grad, ref_dx, atol=atol, rtol=atol)
+        if grad_weight:
+            torch.testing.assert_close(norm.weight.grad, ref_dw, atol=atol, rtol=atol)
+    finally:
+        _restore_upstream_norms()
+
+
+def test_centered_rms_norm_zero_row_preserves_autograd():
+    x = torch.empty((0, 128), dtype=torch.bfloat16, requires_grad=True)
+    w = torch.zeros(128, dtype=torch.bfloat16, requires_grad=True)
+    out = centered_rms_norm(x, w, 1e-6)
+    assert out.shape == (0, 128)
+    assert out.requires_grad
+    out.sum().backward()
+    assert x.grad is not None and x.grad.shape == (0, 128)
+    assert w.grad is not None and torch.equal(w.grad, torch.zeros_like(w))
 
 
 def test_tiny_muse_glimmer_model_parity_and_idempotency():

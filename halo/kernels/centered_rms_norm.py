@@ -115,13 +115,14 @@ class _CenteredRMSNorm(torch.autograd.Function):
         shape = x.shape
         width = shape[-1]
         x2d = _as_rows(x)
+        weight_c = weight if weight.stride(-1) == 1 else weight.contiguous()
         n_rows = x2d.shape[0]
         y = torch.empty_like(x2d)
         inv_rms = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_size = triton.next_power_of_2(width)
         _centered_rms_norm_fwd_kernel[(n_rows,)](
             x2d,
-            weight,
+            weight_c,
             y,
             inv_rms,
             n_rows,
@@ -132,7 +133,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
             BLOCK_SIZE=block_size,
             num_warps=_num_warps(block_size),
         )
-        ctx.save_for_backward(x2d, weight, inv_rms)
+        ctx.save_for_backward(x2d, weight_c, inv_rms)
         ctx.shape = shape
         ctx.block_size = block_size
         return y.view(shape)
@@ -193,8 +194,6 @@ def centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -
 
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Gemma-2 centered RMSNorm ``(x / rms(x)) * (1 + weight)`` in fp32, cast once back to ``x.dtype``."""
-    if x.numel() == 0:
-        return torch.empty_like(x)
-    if x.is_cuda and x.dtype != torch.float64 and x.shape[-1] <= _MAX_FUSED_SIZE:
+    if x.numel() > 0 and x.is_cuda and x.dtype != torch.float64 and x.shape[-1] <= _MAX_FUSED_SIZE:
         return _CenteredRMSNorm.apply(x, weight, eps)
     return centered_rms_norm_eager(x, weight, eps)
