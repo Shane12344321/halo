@@ -144,9 +144,7 @@ def test_a_nonstock_tokenizer_declaration_keeps_auto_resolution(model_dir, monke
             return 2
 
     fake = FakeTokenizer()
-    monkeypatch.setattr(
-        prepare_dataset_tool.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: fake
-    )
+    monkeypatch.setattr(prepare_dataset_tool.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: fake)
 
     assert prepare_dataset_tool.load_tokenizer(_tokenizer_load_config(model_copy)) is fake
 

@@ -78,7 +78,9 @@ def test_an_in_memory_text_pack_uses_the_fork_pool(tmp_path, monkeypatch):
 
     ids = {"one": 2, "two": 3}
     documents = [[ids[word] for word in text.split()] + [tokenizer.eos_token_id] for text in texts]
-    reference = pack_dataset(Dataset.from_dict({"input_ids": documents}), 8, "bfd", map_kwargs={"keep_in_memory": True})
+    reference = pack_dataset(
+        Dataset.from_dict({"input_ids": documents}), 8, "bfd", map_kwargs={"keep_in_memory": True}
+    )
     assert used == [True]
     assert list(packed["input_ids"]) == list(reference["input_ids"])
     assert list(packed["seq_lengths"]) == list(reference["seq_lengths"])

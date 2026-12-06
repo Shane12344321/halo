@@ -225,6 +225,26 @@ def _has_string_field(schema: pa.Schema, name: str) -> bool:
     return pa.types.is_string(field_type) or pa.types.is_large_string(field_type)
 
 
+def _fits_in_memory_parquet_budget(path: str, text_field: str | None = None) -> bool:
+    """Whether ``path`` is a readable local Parquet file (optionally with a string ``text_field``) whose uncompressed
+    size fits within a quarter of currently available host/cgroup RAM."""
+    try:
+        with pq.ParquetFile(path) as parquet:
+            schema = parquet.schema_arrow
+            metadata = parquet.metadata
+            uncompressed_bytes = sum(
+                metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)
+            )
+        available = _available_host_ram_bytes()
+        return (
+            (text_field is None or _has_string_field(schema, text_field))
+            and available is not None
+            and uncompressed_bytes <= available // _IN_MEMORY_PARQUET_RAM_DIVISOR
+        )
+    except Exception:
+        return False
+
+
 @contextlib.contextmanager
 def local_parquet_table_in_thread(source: str, text_field: str) -> Iterator[_ThreadedLocalParquetRead]:
     """Decode a local Parquet file to memory while the block runs when its text column can take the fused raw-text
@@ -234,23 +254,12 @@ def local_parquet_table_in_thread(source: str, text_field: str) -> Iterator[_Thr
     failure raises on exit."""
     read = _ThreadedLocalParquetRead()
     source_type, _bucket, path = parse_dataset_source(source)
-    eligible = source_type == "local" and data_file_builder(path) == "parquet" and os.path.isfile(path)
-    if eligible:
-        try:
-            with pq.ParquetFile(path) as parquet:
-                schema = parquet.schema_arrow
-                metadata = parquet.metadata
-                uncompressed_bytes = sum(
-                    metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups)
-                )
-            available = _available_host_ram_bytes()
-            eligible = (
-                _has_string_field(schema, text_field)
-                and available is not None
-                and uncompressed_bytes <= available // _IN_MEMORY_PARQUET_RAM_DIVISOR
-            )
-        except Exception:
-            eligible = False
+    eligible = (
+        source_type == "local"
+        and data_file_builder(path) == "parquet"
+        and os.path.isfile(path)
+        and _fits_in_memory_parquet_budget(path, text_field)
+    )
     if not eligible:
         with local_parquet_copy_in_child(source):
             yield read
@@ -272,7 +281,12 @@ def local_parquet_table_in_thread(source: str, text_field: str) -> Iterator[_Thr
         raise read.error
 
 
-def load_dataset_from_source(path: str, *, local_parquet_table: pa.Table | None = None) -> Dataset | DatasetDict:
+def load_dataset_from_source(
+    path: str,
+    *,
+    local_parquet_table: pa.Table | None = None,
+    prefer_in_memory_parquet: bool = False,
+) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -307,6 +321,12 @@ def load_dataset_from_source(path: str, *, local_parquet_table: pa.Table | None 
             if builder == "parquet" and os.path.isfile(key):
                 if local_parquet_table is not None:
                     return _load_local_parquet_in_memory(key, local_parquet_table)
+                if (
+                    prefer_in_memory_parquet
+                    and not os.path.exists(_local_parquet_copy(key)[1])
+                    and _fits_in_memory_parquet_budget(key)
+                ):
+                    return _load_local_parquet_in_memory(key, pq.read_table(key))
                 return _load_local_parquet(key)
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)

@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, field
 
 import pyarrow as pa
@@ -21,6 +22,7 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.pipeline.bulk_encoder import preload_gigatoken_json, prepare_bulk_encoder
 from halo.data.pipeline.coordinated_map import (
     dataset_num_proc_override,
     ensure_cache_dir,
@@ -41,6 +43,7 @@ from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -79,14 +82,10 @@ def bake_num_proc() -> int:
 
 
 def _use_threaded_local_parquet(config: PreprocessingConfig) -> bool:
-    """Whether a local input can take the in-memory fused raw-text path without being pickled to pack workers."""
+    """Whether a local input can take the in-memory raw-text path without being pickled to map workers."""
     workers = resolve_map_num_proc(config.num_proc)
     return (
-        not config.is_vlm
-        and config.mode == "text"
-        and config.pack_sequences
-        and config.append_eos
-        and (workers == 1 or sys.platform == "linux")
+        not config.is_vlm and config.mode == "text" and config.append_eos and (workers == 1 or sys.platform == "linux")
     )
 
 
@@ -126,13 +125,38 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    gt_holder: list[object] = []
+    gt_thread: threading.Thread | None = None
     if _use_local_tokenizers_backend(config):
-        tokenizer = PreTrainedTokenizerFast.from_pretrained(
+        if getattr(config, "mode", None) == "text" and getattr(config, "tokenizer_backend", "hf") == "hf":
+            tok_json = os.path.join(config.model_name_or_path, "tokenizer.json")
+            gt_thread = threading.Thread(
+                target=lambda: gt_holder.append(preload_gigatoken_json(tok_json)),
+                name="gigatoken-load",
+                daemon=True,
+            )
+            gt_thread.start()
+        try:
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
+        finally:
+            if gt_thread is not None:
+                gt_thread.join()
+        pre_override_vocab = tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
-    else:
-        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+        pre_override_vocab = -1
     apply_tokenizer_overrides(tokenizer, config)
+    if (
+        gt_holder
+        and gt_holder[0] is not None
+        and not tokenizer.split_special_tokens
+        and tokenizer.backend_tokenizer.get_vocab_size(with_added_tokens=True) == pre_override_vocab
+    ):
+        prepare_bulk_encoder(tokenizer, prebuilt_gt=gt_holder[0])
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -159,7 +183,11 @@ def load_input_dataset(args: PrepareDatasetArguments, *, local_parquet_table: pa
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input, local_parquet_table=local_parquet_table)
+    dataset = load_dataset_from_source(
+        args.input,
+        local_parquet_table=local_parquet_table,
+        prefer_in_memory_parquet=local_parquet_table is None and sys.platform == "linux" and not is_multi_rank_run(),
+    )
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -398,6 +426,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             input_warmup = local_parquet_copy_in_child(args.input)
         with input_warmup as parquet_read:
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            if not config.is_vlm and config.mode == "text" and config.tokenizer_backend == "hf":
+                prepare_bulk_encoder(tokenizer_or_processor)
         preloaded_table = getattr(parquet_read, "table", None)
         if preloaded_table is None:
             dataset = load_input_dataset(args)
