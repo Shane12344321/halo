@@ -13,7 +13,7 @@ import sys
 import traceback
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from multiprocessing.connection import wait as wait_connections
 from typing import Any
 
@@ -107,6 +107,42 @@ def _maps_in_workers(num_proc: int | None) -> bool:
 
 def datasets_cache_dir() -> str:
     return os.environ.get("HF_DATASETS_CACHE") or str(datasets.config.HF_DATASETS_CACHE)
+
+
+def is_scratch_cache_active() -> bool:
+    """Whether coordinated operations are currently writing into a temporary :func:`scratch_dataset_maps` directory."""
+    return _scratch_cache_dir is not None
+
+
+def resolve_pack_strategy(strategy: str) -> tuple[Callable[[pa.Table, int], pa.Table], int]:
+    """Return ``(packer_fn, batch_rows)`` for ``strategy``, raising ``ValueError`` for unknown strategies."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    return _TRL_PACKERS[strategy], _PACK_BATCH_ROWS
+
+
+def save_arrow_tables(tables: Iterable[pa.Table], cache_path: str) -> Dataset:
+    """Stream ``tables`` atomically into one HF-annotated Arrow IPC file at ``cache_path`` and return it mapped."""
+    tmp_path = f"{cache_path}.tmp-{os.getpid()}"
+    hf_meta: dict[bytes, bytes] | None = None
+    out_stream: pa.ipc.RecordBatchStreamWriter | None = None
+    try:
+        with contextlib.ExitStack() as stack:
+            for table in tables:
+                if out_stream is None:
+                    features = Features.from_arrow_schema(table.schema)
+                    hf_meta = {b"huggingface": json.dumps({"info": {"features": features.to_dict()}}).encode("utf-8")}
+                    sink = stack.enter_context(pa.OSFile(tmp_path, "wb"))
+                    out_stream = stack.enter_context(pa.ipc.new_stream(sink, table.schema.with_metadata(hf_meta)))
+                assert hf_meta is not None
+                out_stream.write_table(table.replace_schema_metadata(hf_meta))
+            assert out_stream is not None
+        os.replace(tmp_path, cache_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
+    return Dataset.from_file(cache_path)
 
 
 def ensure_cache_dir() -> str:

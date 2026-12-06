@@ -274,13 +274,11 @@ Larger or ineligible inputs are streamed to the memory-mapped Arrow copy. With m
 must be memory-mapped except on Linux, where forked pack workers inherit an in-memory source copy-on-write.
 Other bakes write intermediate datasets at the tokenize, filter, label and pack steps.
 
-With a byte-level BPE tokenizer (no normalizer, an isolating `Split` regex then `ByteLevel`), such as Mistral's, a
-worker splits each document on the tokenizer's own pattern with Python `regex` and takes each piece's ids from a
-per-process cache that the tokenizer's model fills (`halo/data/pipeline/piece_encoder.py`). This skips the offset
-bookkeeping of `tokenizers` and returns the same ids. A document holding an added token's text, or a character the
-two regex engines class differently (their Unicode tables differ), encodes through `encode_batch_fast`, as does every
-other tokenizer. On 10,000 FineWeb-Edu rows with Mistral Small 4's tokenizer, one CPU encoded them in 7.9 s instead
-of 18.1 s.
+With a stock `PreTrainedTokenizerFast` whose backend is bit-exact under `gigatoken` (verified on an adversarial
+probe set including added tokens and Unicode edge cases, with padding, truncation, dropout and `split_special_tokens`
+off), raw-text packing and tokenization pass non-null Arrow string buffers zero-copy into `gigatoken`'s Rayon batch
+encoder (`halo/data/pipeline/bulk_encoder.py`) and pack/assemble `int32` Arrow outputs in-process without forking.
+Any incompatible tokenizer falls back to `encode_batch_fast` or scalar encoding.
 The scratch directory under `HF_DATASETS_CACHE` holds these intermediates until the bake ends; an S3 or Hub output
 also needs space for the baked dataset. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer

@@ -1,12 +1,18 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
 import functools
+import hashlib
 import logging
+import os
+import uuid
 from collections.abc import Callable
 from typing import Any
 
+import datasets
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
-from datasets import Dataset, Features
+from datasets import Dataset, DatasetInfo, Features, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -21,7 +27,16 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.bulk_encoder import INT32_MAX, is_stock_fast_tokenizer, prepare_bulk_encoder
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_operation,
+    coordinated_filter,
+    coordinated_map,
+    is_scratch_cache_active,
+    resolve_map_num_proc,
+    save_arrow_tables,
+)
+from halo.data.pipeline.map_cache_key import keyed_by_fingerprint, map_cache_file_name, stamp_cache_key
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -42,6 +57,7 @@ from halo.model_loading.tokenizer_setup import (
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +230,106 @@ def _bake_labels(
     )
 
 
+def _tokenize_text_bulk(
+    dataset: Dataset, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig, split_name: str
+) -> Dataset | None:
+    """In-process zero-copy bulk text tokenization with ``int8`` ``attention_mask``, or ``None`` when ineligible."""
+    eligible = (
+        config.mode == "text"
+        and not config.is_vlm
+        and not config.train_on_completions_only
+        and config.tokenizer_backend == "hf"
+        and config.append_eos
+        and tokenizer.eos_token_id is not None
+        and 0 <= tokenizer.eos_token_id <= INT32_MAX
+        and not is_multi_rank_run()
+        and len(dataset) > 0
+        and (config.pack_sequences or config.max_length >= 1)
+        and dataset.format["type"] is None
+        and (config.text_field in dataset.format["columns"] or dataset.format["output_all_columns"])
+        and dataset.features.get(config.text_field) in (Value("string"), Value("large_string"))
+        and is_stock_fast_tokenizer(tokenizer)
+    )
+    if not eligible:
+        return None
+    encoder = prepare_bulk_encoder(tokenizer, reset_backend=True)
+    if encoder is None:
+        return None
+    logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    rows = keyed_by_fingerprint(dataset).select_columns(config.text_field)
+    eos_id = tokenizer.eos_token_id
+    cap = config.max_length - 1 if not config.pack_sequences else None
+    parallel = None if resolve_map_num_proc(config.num_proc) > 1 else False
+    key_opts = {
+        "text_field": config.text_field,
+        "max_length": config.max_length,
+        "pack_sequences": config.pack_sequences,
+        "append_eos": config.append_eos,
+        "selection": rows._fingerprint,
+        "tokenizer": tokenizer,
+        "eos_id": eos_id,
+        "split_special_tokens": tokenizer.split_special_tokens,
+    }
+    cache_file_name = (
+        f"scratch-tokenize-text-{split_name}-{uuid.uuid4().hex}.arrow"
+        if is_scratch_cache_active()
+        else map_cache_file_name("bulk_tokenize_text", _tokenize_text_bulk, rows, split_name, key_opts)
+    )
+
+    def build_table() -> pa.Table:
+        col = rows.data.column(config.text_field)
+        if rows._indices is not None:
+            col = pc.take(col, rows._indices.column(0))
+        accepted = pc.indices_nonzero(pc.greater(pc.binary_length(col), 0))
+        if not len(accepted):
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({len(col)} → 0). Check text_field={config.text_field!r} against the source rows."
+            )
+        ids = encoder.encode_arrow(
+            pc.take(col, accepted) if len(accepted) != len(col) else col, eos_id=eos_id, cap=cap, parallel=parallel
+        )
+        masks = [
+            pa.ListArray.from_arrays(
+                c.offsets,
+                pa.Array.from_buffers(pa.int8(), len(c.values), [None, pa.py_buffer(b"\x01" * len(c.values))]),
+            )
+            for c in ids.chunks
+        ]
+        return pa.Table.from_arrays(
+            [ids, pa.chunked_array(masks, type=pa.list_(pa.int8()))], names=["input_ids", "attention_mask"]
+        )
+
+    context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    if not datasets.is_caching_enabled():
+        table = build_table()
+        report_rejected_rows(len(dataset), table.num_rows, context)
+        result = Dataset(
+            table,
+            info=DatasetInfo(features=Features.from_arrow_schema(table.schema)),
+            fingerprint=hashlib.md5(cache_file_name.encode()).hexdigest()[:16],
+        )
+        stamp_cache_key(result, cache_file_name)
+        return result
+
+    def tokenize_rows(cache_file_name: str, load_from_cache_file: bool, **_kwargs) -> Dataset:
+        return (
+            Dataset.from_file(cache_file_name)
+            if (load_from_cache_file and os.path.exists(cache_file_name))
+            else save_arrow_tables([build_table()], cache_file_name)
+        )
+
+    result = coordinated_dataset_operation(
+        tokenize_rows,
+        dataset=rows,
+        operation_name=f"tokenizing {split_name}",
+        num_proc=1,
+        cache_file_name=cache_file_name,
+    )
+    report_rejected_rows(len(dataset), len(result), context)
+    return result
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -227,6 +343,9 @@ def tokenize_dataset(
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    tokenized = _tokenize_text_bulk(dataset, tokenizer, config, split_name)
+    if tokenized is not None:
+        return tokenized
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 

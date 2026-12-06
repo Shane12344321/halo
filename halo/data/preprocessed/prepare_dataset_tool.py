@@ -6,21 +6,34 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import shutil
 import sys
+import threading
 from dataclasses import dataclass, field
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
+from tokenizers import AddedToken, Tokenizer
+from transformers import (
+    AutoConfig,
+    AutoProcessor,
+    AutoTokenizer,
+    PreTrainedTokenizer,
+    PreTrainedTokenizerBase,
+    PreTrainedTokenizerFast,
+    TokenizersBackend,
+)
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.pipeline.bulk_encoder import INT32_MAX, preload_gigatoken_json, prepare_bulk_encoder
 from halo.data.pipeline.coordinated_map import (
     dataset_num_proc_override,
     ensure_cache_dir,
@@ -28,7 +41,8 @@ from halo.data.pipeline.coordinated_map import (
     scratch_dataset_maps,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.packed_text import stream_pack_parquet_batches
+from halo.data.preprocessed.preparation import finalize_preprocessed_splits, preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import (
     load_dataset_from_source,
@@ -36,16 +50,30 @@ from halo.data.sources.loading import (
     local_parquet_table_in_thread,
     split_train_test,
 )
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    data_file_builder,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
+from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+# Parquet streaming batch size: exact multiple of TRL's 1,000-row pack batch so streaming keeps Rayon and BFD saturated.
+_STREAM_PARQUET_BATCH_ROWS = 5_000
+_NAMED_SPECIAL_KEYS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
+_LEGACY_TOKENIZER_SIDECARS = ("added_tokens.json", "special_tokens_map.json", "chat_template.json")
+_MISTRAL_REGEX_PATCH_MIN_VOCAB = 100_000
 
 
 @dataclass
@@ -79,14 +107,10 @@ def bake_num_proc() -> int:
 
 
 def _use_threaded_local_parquet(config: PreprocessingConfig) -> bool:
-    """Whether a local input can take the in-memory fused raw-text path without being pickled to pack workers."""
+    """Whether a local input can take the in-memory raw-text path without being pickled to map workers."""
     workers = resolve_map_num_proc(config.num_proc)
     return (
-        not config.is_vlm
-        and config.mode == "text"
-        and config.pack_sequences
-        and config.append_eos
-        and (workers == 1 or sys.platform == "linux")
+        not config.is_vlm and config.mode == "text" and config.append_eos and (workers == 1 or sys.platform == "linux")
     )
 
 
@@ -124,15 +148,164 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _has_dict_special_token(cfg: dict) -> bool:
+    """Whether ``cfg`` carries serialized ``AddedToken`` dicts that stock ``from_pretrained`` converts."""
+    if any(isinstance(cfg.get(key), dict) for key in _NAMED_SPECIAL_KEYS):
+        return True
+    for key in ("additional_special_tokens", "extra_special_tokens"):
+        val = cfg.get(key)
+        if isinstance(val, dict):
+            if "__type" in val or any(isinstance(item, dict) for item in val.values()):
+                return True
+        elif isinstance(val, list) and any(isinstance(item, dict) for item in val):
+            return True
+    return False
+
+
+def _load_local_fast_tokenizer(path: str) -> tuple[PreTrainedTokenizerFast, bool] | None:
+    """Direct local ``TokenizersBackend``/``PreTrainedTokenizerFast`` load avoiding Python ``json.load`` of the full
+    ``tokenizer.json`` and ``copy.deepcopy`` of added-token tables. Returns ``(tokenizer, backend_mutated)`` or
+    ``None`` when any legacy sidecar or custom config requires stock ``from_pretrained``."""
+    tok_json_path = os.path.join(path, "tokenizer.json")
+    cfg_path = os.path.join(path, "tokenizer_config.json")
+    try:
+        entries = os.listdir(path)
+        if any(name in entries for name in _LEGACY_TOKENIZER_SIDECARS) or any(
+            name.startswith("chat_template_") for name in entries
+        ):
+            return None
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(cfg, dict)
+        or "auto_map" in cfg
+        or cfg.get("tokenizer_class") not in ("TokenizersBackend", "PreTrainedTokenizerFast")
+        or cfg.get("added_tokens_decoder")
+        or cfg.get("post_processor") is not None
+        or cfg.get("fix_mistral_regex")
+        or _has_dict_special_token(cfg)
+    ):
+        return None
+    raw = Tokenizer.from_file(tok_json_path)
+    ct_path = os.path.join(path, "chat_template.jinja")
+    has_ct = os.path.isfile(ct_path)
+    if has_ct:
+        with open(ct_path, encoding="utf-8") as fh:
+            cfg["chat_template"] = fh.read()
+    cls = TokenizersBackend if cfg.get("tokenizer_class") == "TokenizersBackend" else PreTrainedTokenizerFast
+    atd = raw.get_added_tokens_decoder()
+    at_map = {str(v): v for v in atd.values()}
+    cfg.pop("tokenizer_class", None)
+    cfg.pop("added_tokens_decoder", None)
+    cfg.update({"name_or_path": path, "vocab_file": None, "is_local": True, "local_files_only": False})
+    for key in _NAMED_SPECIAL_KEYS:
+        if key in cfg and cfg[key] is not None and at_map:
+            cfg[key] = at_map.get(str(cfg[key]), cfg[key])
+
+    obj = cls.__new__(cls)
+    obj._tokenizer = raw
+    truncation = cfg.pop("tokenizer_truncation", None) or raw.truncation
+    if truncation is not None:
+        raw.enable_truncation(**truncation)
+        cfg.setdefault("max_length", truncation["max_length"])
+        cfg.setdefault("truncation_side", truncation["direction"])
+        cfg.setdefault("stride", truncation["stride"])
+        cfg.setdefault("truncation_strategy", truncation["strategy"])
+    else:
+        raw.no_truncation()
+    padding = cfg.pop("tokenizer_padding", None) or raw.padding
+    if padding is not None:
+        raw.enable_padding(**padding)
+        cfg.setdefault("pad_token", padding["pad_token"])
+        cfg.setdefault("pad_token_type_id", padding["pad_type_id"])
+        cfg.setdefault("padding_side", padding["direction"])
+        cfg.setdefault("max_length", padding["length"])
+        cfg.setdefault("pad_to_multiple_of", padding["pad_to_multiple_of"])
+    cfg.setdefault("backend", "tokenizers")
+    explicit_bos_eos = "add_bos_token" in cfg or "add_eos_token" in cfg
+    obj._add_bos_token = cfg.get("add_bos_token", False)
+    obj._add_eos_token = cfg.get("add_eos_token", False)
+    obj._should_update_post_processor = explicit_bos_eos or raw.post_processor is None
+    add_prefix_space = cfg.get("add_prefix_space", False)
+    PreTrainedTokenizerBase.__init__(obj, **cfg)
+    obj.init_kwargs["added_tokens_decoder"] = atd
+    obj.add_prefix_space = add_prefix_space
+    obj._tokenizer.encode_special_tokens = obj.split_special_tokens
+    obj.files_loaded = [tok_json_path, cfg_path, *([ct_path] if has_ct else [])]
+
+    encoder_set = set(at_map)
+    tokens_to_add = []
+    for val in obj._special_tokens_map.values():
+        if val is not None and str(val) not in encoder_set:
+            tokens_to_add.append(val)
+            encoder_set.add(str(val))
+    extras = (
+        obj._extra_special_tokens.values()
+        if isinstance(obj._extra_special_tokens, dict)
+        else obj._extra_special_tokens
+    )
+    for tok in extras:
+        if str(tok) not in encoder_set:
+            tokens_to_add.append(tok)
+            encoder_set.add(str(tok))
+    if tokens_to_add:
+        all_named = {str(t) for t in obj._special_tokens_map.values() if t}
+        fixed = []
+        for token in tokens_to_add:
+            if isinstance(token, str):
+                token = AddedToken(token, special=True)
+            elif isinstance(token, AddedToken) and not token.special and str(token) in all_named:
+                token.special = True
+            fixed.append(token)
+        obj.add_tokens(fixed)
+
+    patched = False
+    if raw.get_vocab_size() > _MISTRAL_REGEX_PATCH_MIN_VOCAB and getattr(raw, "pre_tokenizer", None) is not None:
+        before_state = raw.pre_tokenizer.__getstate__()
+        obj._tokenizer = cls._patch_mistral_regex(
+            obj._tokenizer,
+            path,
+            is_local=True,
+            init_kwargs=obj.init_kwargs,
+            fix_mistral_regex=cfg.get("fix_mistral_regex"),
+        )
+        patched = obj._tokenizer.pre_tokenizer.__getstate__() != before_state
+    obj._should_update_post_processor = obj._should_update_post_processor or obj._tokenizer.post_processor is None
+    if obj._should_update_post_processor:
+        obj.update_post_processor()
+    return obj, bool(tokens_to_add) or patched
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    if _use_local_tokenizers_backend(config):
+    backend_mutated = True
+    is_local_stock = _use_local_tokenizers_backend(config)
+    direct = _load_local_fast_tokenizer(config.model_name_or_path) if is_local_stock else None
+    if direct is not None:
+        tokenizer, backend_mutated = direct
+    elif is_local_stock:
         tokenizer = PreTrainedTokenizerFast.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
     else:
-        tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
+    vocab_mutated = bool(config.pad_token or config.eos_token or config.bos_token or tokenizer.pad_token is None)
     apply_tokenizer_overrides(tokenizer, config)
+    if (
+        direct is not None
+        and not backend_mutated
+        and not vocab_mutated
+        and getattr(config, "mode", None) == "text"
+        and getattr(config, "tokenizer_backend", "hf") == "hf"
+        and not tokenizer.split_special_tokens
+    ):
+        gt = preload_gigatoken_json(os.path.join(config.model_name_or_path, "tokenizer.json"))
+        if gt is not None:
+            prepare_bulk_encoder(tokenizer, prebuilt_gt=gt)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -159,7 +332,11 @@ def load_input_dataset(args: PrepareDatasetArguments, *, local_parquet_table: pa
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input, local_parquet_table=local_parquet_table)
+    dataset = load_dataset_from_source(
+        args.input,
+        local_parquet_table=local_parquet_table,
+        prefer_in_memory_parquet=local_parquet_table is None and sys.platform == "linux" and not is_multi_rank_run(),
+    )
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -305,18 +482,38 @@ def bake_scratch_path(destination: str) -> str:
     return os.path.join(ensure_cache_dir(), f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
 
 
-def bake(
-    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
-) -> None:
-    """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
-    later run re-reads them."""
-    logger.info(f"Processing dataset into {output_dir}")
-    shutil.rmtree(scratch, ignore_errors=True)
-    with scratch_dataset_maps(scratch):
-        metadata = preprocess_dataset(
-            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
-        )["metadata"]
+def _can_stream_local_parquet(args: PrepareDatasetArguments, config: PreprocessingConfig) -> str | None:
+    """Return the local ``.parquet`` path if it qualifies for 3-stage streaming raw-text packing, else ``None``."""
+    if (
+        getattr(args, "test_size", None) is not None
+        or config.is_vlm
+        or config.mode != "text"
+        or not config.pack_sequences
+        or not config.append_eos
+        or config.tokenizer_backend != "hf"
+        or config.num_shards != 1
+        or is_multi_rank_run()
+    ):
+        return None
+    source_type, _bucket, path = parse_dataset_source(args.input)
+    if source_type != "local" or data_file_builder(path) != "parquet" or not os.path.isfile(path):
+        return None
+    try:
+        with pq.ParquetFile(path) as parquet:
+            schema = parquet.schema_arrow
+            if parquet.metadata.num_rows == 0 or config.text_field not in schema.names:
+                return None
+            if set(schema.names) & set(VLM_IMAGE_COLUMNS):
+                return None
+            field_type = schema.field(config.text_field).type
+            if not (pa.types.is_string(field_type) or pa.types.is_large_string(field_type)):
+                return None
+    except Exception:
+        return None
+    return path
 
+
+def _log_bake_summary(metadata, config: PreprocessingConfig) -> None:
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")
     logger.info("=" * 60)
@@ -329,6 +526,77 @@ def bake(
     else:
         logger.info(f"Packed: {metadata.packed}")
     logger.info("=" * 60)
+
+
+def bake(
+    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
+) -> None:
+    """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
+    later run re-reads them."""
+    logger.info(f"Processing dataset into {output_dir}")
+    shutil.rmtree(scratch, ignore_errors=True)
+    with scratch_dataset_maps(scratch):
+        metadata = preprocess_dataset(
+            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
+        )["metadata"]
+    _log_bake_summary(metadata, config)
+
+
+def _stream_bake_local_parquet(
+    parquet_path: str, config: PreprocessingConfig, staged: str, scratch: str
+) -> PreTrainedTokenizer | None:
+    """Overlap Parquet ``iter_batches`` with ``load_tokenizer``, then stream-encode+pack+write in one pass.
+    Returns ``None`` on success, or the already-loaded ``tokenizer`` if the tokenizer is ineligible for bulk encoding."""
+    pq_q: queue.Queue[tuple[pa.Array | None, BaseException | None]] = queue.Queue(maxsize=16)
+    stop_event = threading.Event()
+
+    def _put_checked(item: tuple[pa.Array | None, BaseException | None]) -> bool:
+        while not stop_event.is_set():
+            try:
+                pq_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _read_batches() -> None:
+        try:
+            with pq.ParquetFile(parquet_path) as parquet:
+                for batch in parquet.iter_batches(batch_size=_STREAM_PARQUET_BATCH_ROWS, columns=[config.text_field]):
+                    if not _put_checked((batch.column(0), None)):
+                        return
+            _put_checked((None, None))
+        except BaseException as exc:
+            _put_checked((None, exc))
+
+    reader = threading.Thread(target=_read_batches, name="parquet-stream", daemon=True)
+    reader.start()
+    try:
+        tokenizer = load_tokenizer(config)
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        encoder = (
+            prepare_bulk_encoder(tokenizer, reset_backend=True)
+            if isinstance(eos_id, int) and 0 <= eos_id <= INT32_MAX
+            else None
+        )
+        if encoder is None:
+            stop_event.set()
+            reader.join()
+            return tokenizer
+        logger.info(f"Processing dataset into {staged}")
+        shutil.rmtree(scratch, ignore_errors=True)
+        with scratch_dataset_maps(scratch):
+            packed = stream_pack_parquet_batches(
+                pq_q, stop_event, encoder, tokenizer, config, "train", resolve_map_num_proc(config.num_proc)
+            )
+            metadata = finalize_preprocessed_splits({"train": packed}, tokenizer, config, None, staged)["metadata"]
+        _log_bake_summary(metadata, config)
+        return None
+    except BaseException:
+        stop_event.set()
+        raise
+    finally:
+        reader.join()
 
 
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
@@ -392,12 +660,34 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
+        stream_path = _can_stream_local_parquet(args, config)
+        if stream_path is not None:
+            try:
+                fallback_tokenizer = _stream_bake_local_parquet(stream_path, config, staged, scratch)
+                if fallback_tokenizer is None:
+                    if output_type == "local":
+                        publish_local_output(staged, destination)
+                else:
+                    dataset = load_input_dataset(args)
+                    require_declared_columns(dataset, config, args.input)
+                    bake(dataset, fallback_tokenizer, config, staged, scratch)
+                    if output_type == "local":
+                        publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+            if output_type != "local":
+                publish_remote_output(staged, output_type, output_key, args)
+            logger.info("Done!")
+            return
         if _use_threaded_local_parquet(config):
             input_warmup = local_parquet_table_in_thread(args.input, config.text_field)
         else:
             input_warmup = local_parquet_copy_in_child(args.input)
         with input_warmup as parquet_read:
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            if not config.is_vlm and config.mode == "text" and config.tokenizer_backend == "hf":
+                prepare_bulk_encoder(tokenizer_or_processor)
         preloaded_table = getattr(parquet_read, "table", None)
         if preloaded_table is None:
             dataset = load_input_dataset(args)
