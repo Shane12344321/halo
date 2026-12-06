@@ -11,7 +11,7 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.pipeline.map_cache_key import keyed_by_fingerprint
-from halo.data.pipeline.piece_encoder import encode_ids
+from halo.data.pipeline.piece_encoder import encode_arrow_int32, encode_ids, prepare_piece_encoder
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.pipeline.text_rows import encode_text_document
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -52,6 +52,9 @@ def _encode_documents(batch: pa.Table, tokenizer: PreTrainedTokenizer, eos_id: i
         backend.no_padding()
         backend.no_truncation()
         backend.encode_special_tokens = tokenizer.split_special_tokens
+        table = encode_arrow_int32(backend, texts, eos_id)
+        if table is not None:
+            return table
         ids = encode_ids(backend, texts)
         for row in ids:
             row.append(eos_id)
@@ -65,6 +68,8 @@ def pack_text_dataset(
 ) -> Dataset:
     """Pack accepted documents in logical row order, with each worker encoding its own complete pack batches."""
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    if type(tokenizer) is PreTrainedTokenizerFast:
+        prepare_piece_encoder(tokenizer.backend_tokenizer)
     rows = keyed_by_fingerprint(dataset).select_columns(config.text_field)
     valid = pc.greater(pc.binary_length(rows.data.column(config.text_field)), 0)
     if rows._indices is not None:
