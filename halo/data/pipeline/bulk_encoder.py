@@ -250,11 +250,16 @@ def prepare_bulk_encoder(
         entry = _encoders.get(key)
         if entry is not None and entry[2] == version:
             return entry[1]
-    try:
-        gt = prebuilt_gt if prebuilt_gt is not None else gigatoken.Tokenizer.from_json(backend.to_str())
-    except Exception:
-        gt = None
-    encoder = BulkEncoder(gt) if (gt is not None and _verify_equivalence(tokenizer, backend, gt)) else None
+    encoder: BulkEncoder | None = None
+    if prebuilt_gt is not None and _verify_equivalence(tokenizer, backend, prebuilt_gt):
+        encoder = BulkEncoder(prebuilt_gt)
+    else:
+        try:
+            gt = gigatoken.Tokenizer.from_json(backend.to_str())
+        except Exception:
+            gt = None
+        if gt is not None and _verify_equivalence(tokenizer, backend, gt):
+            encoder = BulkEncoder(gt)
     with _cache_lock:
         if len(_encoders) >= _MAX_CACHED_ENCODERS and key not in _encoders:
             _encoders.pop(next(iter(_encoders)))

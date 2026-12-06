@@ -72,7 +72,7 @@ _BAKE_RESERVED_CPUS = 2
 # Parquet streaming batch size: exact multiple of TRL's 1,000-row pack batch so streaming keeps Rayon and BFD saturated.
 _STREAM_PARQUET_BATCH_ROWS = 5_000
 _NAMED_SPECIAL_KEYS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
-_LEGACY_TOKENIZER_SIDECARS = ("added_tokens.json", "special_tokens_map.json")
+_LEGACY_TOKENIZER_SIDECARS = ("added_tokens.json", "special_tokens_map.json", "chat_template.json")
 _MISTRAL_REGEX_PATCH_MIN_VOCAB = 100_000
 
 
@@ -148,9 +148,23 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _has_dict_special_token(cfg: dict) -> bool:
+    """Whether ``cfg`` carries serialized ``AddedToken`` dicts that stock ``from_pretrained`` converts."""
+    if any(isinstance(cfg.get(key), dict) for key in _NAMED_SPECIAL_KEYS):
+        return True
+    for key in ("additional_special_tokens", "extra_special_tokens"):
+        val = cfg.get(key)
+        if isinstance(val, dict):
+            if "__type" in val or any(isinstance(item, dict) for item in val.values()):
+                return True
+        elif isinstance(val, list) and any(isinstance(item, dict) for item in val):
+            return True
+    return False
+
+
 def _load_local_fast_tokenizer(path: str) -> tuple[PreTrainedTokenizerFast, bool] | None:
     """Direct local ``TokenizersBackend``/``PreTrainedTokenizerFast`` load avoiding Python ``json.load`` of the full
-    ``tokenizer.json`` and ``copy.deepcopy`` of added-token tables. Returns ``(tokenizer, pre_tokenizer_patched)`` or
+    ``tokenizer.json`` and ``copy.deepcopy`` of added-token tables. Returns ``(tokenizer, backend_mutated)`` or
     ``None`` when any legacy sidecar or custom config requires stock ``from_pretrained``."""
     tok_json_path = os.path.join(path, "tokenizer.json")
     cfg_path = os.path.join(path, "tokenizer_config.json")
@@ -170,6 +184,8 @@ def _load_local_fast_tokenizer(path: str) -> tuple[PreTrainedTokenizerFast, bool
         or cfg.get("tokenizer_class") not in ("TokenizersBackend", "PreTrainedTokenizerFast")
         or cfg.get("added_tokens_decoder")
         or cfg.get("post_processor") is not None
+        or cfg.get("fix_mistral_regex")
+        or _has_dict_special_token(cfg)
     ):
         return None
     raw = Tokenizer.from_file(tok_json_path)
@@ -259,21 +275,20 @@ def _load_local_fast_tokenizer(path: str) -> tuple[PreTrainedTokenizerFast, bool
     obj._should_update_post_processor = obj._should_update_post_processor or obj._tokenizer.post_processor is None
     if obj._should_update_post_processor:
         obj.update_post_processor()
-    return obj, patched
+    return obj, bool(tokens_to_add) or patched
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    pre_tokenizer_patched = False
+    backend_mutated = True
     is_local_stock = _use_local_tokenizers_backend(config)
-    if is_local_stock:
-        direct = _load_local_fast_tokenizer(config.model_name_or_path)
-        if direct is not None:
-            tokenizer, pre_tokenizer_patched = direct
-        else:
-            tokenizer = PreTrainedTokenizerFast.from_pretrained(
-                config.model_name_or_path, trust_remote_code=config.trust_remote_code
-            )
+    direct = _load_local_fast_tokenizer(config.model_name_or_path) if is_local_stock else None
+    if direct is not None:
+        tokenizer, backend_mutated = direct
+    elif is_local_stock:
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
     else:
         tokenizer = AutoTokenizer.from_pretrained(
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
@@ -281,8 +296,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     vocab_mutated = bool(config.pad_token or config.eos_token or config.bos_token or tokenizer.pad_token is None)
     apply_tokenizer_overrides(tokenizer, config)
     if (
-        is_local_stock
-        and not pre_tokenizer_patched
+        direct is not None
+        and not backend_mutated
         and not vocab_mutated
         and getattr(config, "mode", None) == "text"
         and getattr(config, "tokenizer_backend", "hf") == "hf"

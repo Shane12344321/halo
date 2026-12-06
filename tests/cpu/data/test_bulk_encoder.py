@@ -1,6 +1,12 @@
 """Zero-copy bulk ``gigatoken`` encoding matches HF ``encode_batch_fast`` bit-for-bit across Arrow layouts and edge
 cases, and falls back cleanly whenever a tokenizer is ineligible or diverges."""
 
+import json
+import queue
+import shutil
+import threading
+import time
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -17,12 +23,16 @@ from halo.data.pipeline.bulk_encoder import (
     is_stock_fast_tokenizer,
     prepare_bulk_encoder,
 )
-from halo.data.pipeline.coordinated_map import scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import resolve_pack_strategy, save_arrow_tables, scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
-from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed import packed_text, prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.packed_text import pack_text_dataset
-from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
+from halo.data.preprocessed.packed_text import pack_text_dataset, stream_pack_parquet_batches
+from halo.data.preprocessed.prepare_dataset_tool import (
+    PrepareDatasetArguments,
+    load_tokenizer,
+    run_dataset_preparation,
+)
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import loading
 from halo.data.sources.loading import load_dataset_from_source
@@ -417,6 +427,147 @@ def test_parallel_eos_scatter_matches_serial(monkeypatch):
     serial = encoder.encode_arrow(col, eos_id=tok.eos_token_id, parallel=False).to_pylist()
     parallel = encoder.encode_arrow(col, eos_id=tok.eos_token_id, parallel=None).to_pylist()
     assert parallel == serial
+
+
+def test_stream_pack_delivers_eof_when_packed_queue_is_full(tmp_path, monkeypatch):
+    """A full ``packed_q`` under slow disk writes must still deliver EOF rather than deadlocking ``write_stage``."""
+    pytest.importorskip("gigatoken")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(packed_text, "_STREAM_QUEUE_DEPTH", 1)
+    real_packer, _ = resolve_pack_strategy("bfd")
+    monkeypatch.setattr(packed_text, "resolve_pack_strategy", lambda _s: (real_packer, 4))
+
+    def slow_save(tables, cache_path):
+        def delayed():
+            for table in tables:
+                time.sleep(0.02)
+                yield table
+
+        return save_arrow_tables(delayed(), cache_path)
+
+    monkeypatch.setattr(packed_text, "save_arrow_tables", slow_save)
+    tok = _bpe_fast_tokenizer()
+    encoder = prepare_bulk_encoder(tok)
+    assert encoder is not None
+    texts = [TEXTS[1 + (i % (len(TEXTS) - 1))] for i in range(40)]
+    pq_q: queue.Queue = queue.Queue()
+    pq_q.put((pa.array(texts, type=pa.string()), None))
+    pq_q.put((None, None))
+    stop_event = threading.Event()
+    config = PreprocessingConfig(model_name_or_path="bpe", mode="text", pack_sequences=True, max_length=32, num_proc=1)
+
+    result_box: list[Dataset] = []
+    err_box: list[BaseException] = []
+
+    def run_stream():
+        try:
+            result_box.append(stream_pack_parquet_batches(pq_q, stop_event, encoder, tok, config, "train", 1))
+        except BaseException as exc:
+            err_box.append(exc)
+
+    worker = threading.Thread(target=run_stream, daemon=True)
+    worker.start()
+    worker.join(timeout=10.0)
+    assert not worker.is_alive(), "stream_pack_parquet_batches deadlocked when packed_q was full at EOF"
+    assert not err_box, err_box[0]
+    docs = [ids + [tok.eos_token_id] for ids in _stock_ids(tok, texts)]
+    expected_rows = []
+    for start in range(0, len(docs), 4):
+        expected_rows.extend(
+            pack_dataset(
+                Dataset.from_dict({"input_ids": docs[start : start + 4]}),
+                32,
+                "bfd",
+                map_kwargs={"keep_in_memory": True},
+            )["input_ids"]
+        )
+    assert list(result_box[0]["input_ids"]) == expected_rows
+
+
+def test_prebuilt_gt_mismatch_falls_back_to_backend_and_load_tokenizer_guards_mutated_state(tmp_path, monkeypatch):
+    """A diverging ``prebuilt_gt`` must fall back to ``backend.to_str()`` without poisoning the cache, and
+    ``load_tokenizer`` must not pass disk ``prebuilt_gt`` after ``from_pretrained`` fallback or ``add_tokens``."""
+    pytest.importorskip("gigatoken")
+    tok = _bpe_fast_tokenizer()
+
+    class _StaleGT:
+        def encode_batch(self, arr, parallel=None):
+            return type("Out", (), {"to_list": lambda self: [[999]] * len(arr)})()
+
+    enc = prepare_bulk_encoder(tok, prebuilt_gt=_StaleGT())
+    assert enc is not None
+    assert prepare_bulk_encoder(tok) is enc
+    assert enc.encode_arrow(pa.array(TEXTS[:6], type=pa.string()), parallel=False).to_pylist() == _stock_ids(
+        tok, TEXTS[:6]
+    )
+
+    # When _load_local_fast_tokenizer falls back to from_pretrained (legacy sidecar), preload_gigatoken_json is skipped.
+    fallback_dir = tmp_path / "fallback"
+    tok.save_pretrained(str(fallback_dir))
+    (fallback_dir / "added_tokens.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        prepare_dataset_tool,
+        "preload_gigatoken_json",
+        lambda _p: pytest.fail("must not preload disk tokenizer.json when direct load fell back or mutated vocab"),
+    )
+    cfg_fb = PreprocessingConfig(model_name_or_path=str(fallback_dir), mode="text")
+    loaded_fb = load_tokenizer(cfg_fb)
+    assert prepare_bulk_encoder(loaded_fb) is not None
+
+    # When _load_local_fast_tokenizer mutates vocab via add_tokens, backend_mutated=True and preload is skipped.
+    mutated_dir = tmp_path / "mutated"
+    tok.save_pretrained(str(mutated_dir))
+    cfg_path = mutated_dir / "tokenizer_config.json"
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["extra_special_tokens"] = [*cfg_data.get("extra_special_tokens", []), "<EXTRA_UNSEEN>"]
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    direct = prepare_dataset_tool._load_local_fast_tokenizer(str(mutated_dir))
+    assert direct is not None and direct[1] is True
+    loaded_mut = load_tokenizer(PreprocessingConfig(model_name_or_path=str(mutated_dir), mode="text"))
+    enc_mut = prepare_bulk_encoder(loaded_mut)
+    assert enc_mut is not None
+    sample = ["hello <EXTRA_UNSEEN> world"]
+    assert enc_mut.encode_arrow(pa.array(sample, type=pa.string()), parallel=False).to_pylist() == _stock_ids(
+        loaded_mut, sample
+    )
+
+
+def test_direct_local_fast_tokenizer_falls_back_on_chat_template_json_dict_specials_and_fix_mistral_regex(tmp_path):
+    """``chat_template.json``, serialized ``AddedToken`` dicts, and ``fix_mistral_regex`` fall back to
+    ``from_pretrained``."""
+    tok = _bpe_fast_tokenizer()
+    base_dir = tmp_path / "base"
+    tok.save_pretrained(str(base_dir))
+    assert prepare_dataset_tool._load_local_fast_tokenizer(str(base_dir)) is not None
+
+    # 1. chat_template.json sidecar
+    ct_json_dir = tmp_path / "ct_json"
+    shutil.copytree(base_dir, ct_json_dir)
+    (ct_json_dir / "chat_template.json").write_text(json.dumps({"chat_template": "{{ messages }}"}), encoding="utf-8")
+    assert prepare_dataset_tool._load_local_fast_tokenizer(str(ct_json_dir)) is None
+
+    # 2. Dict AddedToken in named special key and in extra_special_tokens
+    dict_named_dir = tmp_path / "dict_named"
+    shutil.copytree(base_dir, dict_named_dir)
+    cfg = json.loads((dict_named_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+    cfg["eos_token"] = {"__type": "AddedToken", "content": "</s>", "special": True}
+    (dict_named_dir / "tokenizer_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert prepare_dataset_tool._load_local_fast_tokenizer(str(dict_named_dir)) is None
+
+    dict_extra_dir = tmp_path / "dict_extra"
+    shutil.copytree(base_dir, dict_extra_dir)
+    cfg = json.loads((dict_extra_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+    cfg["extra_special_tokens"] = [{"__type": "AddedToken", "content": "[INST]", "special": True}]
+    (dict_extra_dir / "tokenizer_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert prepare_dataset_tool._load_local_fast_tokenizer(str(dict_extra_dir)) is None
+
+    # 3. fix_mistral_regex on small vocab (<= 100k)
+    mistral_fix_dir = tmp_path / "mistral_fix"
+    shutil.copytree(base_dir, mistral_fix_dir)
+    cfg = json.loads((mistral_fix_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+    cfg["fix_mistral_regex"] = True
+    (mistral_fix_dir / "tokenizer_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert prepare_dataset_tool._load_local_fast_tokenizer(str(mistral_fix_dir)) is None
 
 
 if __name__ == "__main__":

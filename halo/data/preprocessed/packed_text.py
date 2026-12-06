@@ -145,8 +145,7 @@ def stream_pack_parquet_batches(
                 stage_error.append(exc)
                 stop_event.set()
             finally:
-                with contextlib.suppress(queue.Full):
-                    packed_q.put_nowait(None)
+                _put_or_stop(packed_q, None, stop_event)
 
         def write_stage() -> None:
             try:
