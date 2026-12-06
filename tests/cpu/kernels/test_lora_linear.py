@@ -71,9 +71,9 @@ def test_fused_lora_linear_matches_peft_forward_and_backward(dtype, dropout, tra
 def test_fused_lora_linear_falls_back_cleanly_for_disabled_and_merged_adapters():
     layer = _make_peft_linear(16, 24, r=4, alpha=8, dropout=0.0, dtype=torch.float32)
     x = torch.randn(2, 5, 16)
-    layer.disable_adapters = True
+    layer.enable_adapters(False)
     torch.testing.assert_close(fused_lora_linear(layer, x), layer(x))
-    layer.disable_adapters = False
+    layer.enable_adapters(True)
     layer.merge()
     torch.testing.assert_close(fused_lora_linear(layer, x), layer(x))
 
