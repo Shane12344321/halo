@@ -217,9 +217,7 @@ def _resolve_whole_arrow_files(split_data: Dataset) -> list[str] | None:
 
 def _try_link_split_to_disk(split_data: Dataset, split_dir: str) -> bool:
     """Hardlink unmodified Arrow cache file(s) directly into ``split_dir`` with ``datasets`` state/info sidecars.
-    Returns False only when the split cannot be linked (in-memory, sliced, media-bearing, existing, or cross-device)."""
-    if os.path.exists(split_dir):
-        return False
+    Returns False only when the split cannot be linked (in-memory, sliced, media-bearing, or cross-device)."""
     paths = _resolve_whole_arrow_files(split_data)
     if paths is None:
         return False
@@ -235,21 +233,31 @@ def _try_link_split_to_disk(split_data: Dataset, split_dir: str) -> bool:
     os.makedirs(split_dir, exist_ok=True)
     num_files = len(paths)
     data_files: list[dict[str, str]] = []
-    linked: list[str] = []
+    staged: list[tuple[str, str]] = []
     try:
         for idx, src in enumerate(paths):
             filename = f"data-{idx:05d}-of-{num_files:05d}.arrow"
             dst = os.path.join(split_dir, filename)
-            os.link(src, dst)
-            linked.append(dst)
+            tmp = f"{dst}.tmp-{os.getpid()}-{idx}"
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            os.link(src, tmp)
+            staged.append((tmp, dst))
             data_files.append({"filename": filename})
     except OSError as exc:
-        for dst in linked:
+        for tmp, _dst in staged:
             with contextlib.suppress(OSError):
-                os.unlink(dst)
+                os.unlink(tmp)
         if exc.errno in _LINK_FALLBACK_ERRNOS:
             return False
         raise
+    keep_names = {entry["filename"] for entry in data_files}
+    for tmp, dst in staged:
+        os.replace(tmp, dst)
+    for name in os.listdir(split_dir):
+        if name.endswith(".arrow") and name not in keep_names:
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(split_dir, name))
 
     state = {
         "_data_files": data_files,
@@ -289,6 +297,12 @@ def _write_artifact(
         for split_name, split_data in splits.items():
             split_dir = os.path.join(output_dir, split_name)
             if not _try_link_split_to_disk(split_data, split_dir):
+                # Unlink any pre-existing Arrow files before save_to_disk so it never truncates a hardlinked cache inode.
+                if os.path.isdir(split_dir):
+                    for name in os.listdir(split_dir):
+                        if name.endswith(".arrow"):
+                            with contextlib.suppress(OSError):
+                                os.unlink(os.path.join(split_dir, name))
                 split_data.save_to_disk(split_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)

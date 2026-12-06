@@ -5,7 +5,7 @@ from itertools import groupby
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset, load_from_disk
+from datasets import Dataset, Features, Value, load_from_disk
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import pack_dataset
 
@@ -143,7 +143,7 @@ def test_empty_zero_row_arrow_split_raises_value_error_not_segfault(tmp_path, mo
     """A 0-row saved Arrow dataset has a 0-chunk ChunkedArray; packing must raise ValueError cleanly."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     source = tmp_path / "empty_raw"
-    Dataset.from_dict({"text": pa.array([], type=pa.string())}).save_to_disk(str(source))
+    Dataset.from_dict({"text": []}, features=Features({"text": Value("string")})).save_to_disk(str(source))
     empty = load_from_disk(str(source), keep_in_memory=False)
     config = PreprocessingConfig(model_name_or_path="word-level", mode="text", pack_sequences=True, num_proc=1)
     with pytest.raises(ValueError, match="Cannot pack"):
