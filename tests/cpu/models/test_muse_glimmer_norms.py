@@ -6,9 +6,14 @@ import pytest
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.kernels.centered_rms_norm import centered_rms_norm
+from halo.kernels.centered_rms_norm import (
+    centered_rms_norm,
+    centered_rms_norm_residual_add,
+    centered_rms_norm_residual_norm,
+)
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
+    UPSTREAM_DECODER_LAYER_FORWARD,
     UPSTREAM_RMS_NORM_FORWARD,
     apply_muse_glimmer_patches,
 )
@@ -19,6 +24,7 @@ from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 def _restore_upstream_norms():
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerRMSNorm, UPSTREAM_RMS_NORM_FORWARD)
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm, UPSTREAM_CENTERED_RMS_NORM_FORWARD)
+    patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextDecoderLayer, UPSTREAM_DECODER_LAYER_FORWARD)
 
 
 @pytest.mark.parametrize("with_scale", [False, True])
@@ -90,19 +96,30 @@ def test_centered_rms_norm_matches_upstream(grad_weight: bool, dtype: torch.dtyp
 
 def test_centered_rms_norm_zero_row_preserves_autograd():
     x = torch.empty((0, 128), dtype=torch.bfloat16, requires_grad=True)
+    res = torch.empty((0, 128), dtype=torch.bfloat16, requires_grad=True)
     w = torch.zeros(128, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.zeros(128, dtype=torch.bfloat16, requires_grad=True)
     out = centered_rms_norm(x, w, 1e-6)
-    assert out.shape == (0, 128)
-    assert out.requires_grad
-    out.sum().backward()
+    assert out.shape == (0, 128) and out.requires_grad
+    res_mid, mlp_in = centered_rms_norm_residual_norm(x, res, w, 1e-6, w2, 1e-6)
+    assert res_mid.shape == (0, 128) and mlp_in.shape == (0, 128)
+    final = centered_rms_norm_residual_add(mlp_in, res_mid, w, 1e-6)
+    assert final.shape == (0, 128) and final.requires_grad
+    (out.sum() + final.sum()).backward()
     assert x.grad is not None and x.grad.shape == (0, 128)
+    assert res.grad is not None and res.grad.shape == (0, 128)
     assert w.grad is not None and torch.equal(w.grad, torch.zeros_like(w))
+    assert w2.grad is not None and torch.equal(w2.grad, torch.zeros_like(w2))
 
 
 def test_tiny_muse_glimmer_model_parity_and_idempotency():
     torch.manual_seed(2)
     family = TINY_DENSE_FAMILIES["muse_glimmer"]
     model_ref = tiny_family_model(family).float()
+    for module in model_ref.modules():
+        if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm):
+            with torch.no_grad():
+                module.weight.copy_(torch.randn_like(module.weight) * 0.1)
     model_opt = copy.deepcopy(model_ref)
     vocab = model_ref.config.get_text_config().vocab_size
     input_ids = torch.randint(0, vocab, (2, 16), generator=torch.Generator().manual_seed(3))

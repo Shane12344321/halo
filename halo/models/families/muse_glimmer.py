@@ -10,7 +10,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.kernels.centered_rms_norm import centered_rms_norm
+from halo.kernels.centered_rms_norm import (
+    centered_rms_norm,
+    centered_rms_norm_residual_add,
+    centered_rms_norm_residual_norm,
+)
 from halo.kernels.chunked_head_loss import fused_head_cross_entropy, warm_fused_head_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -21,6 +25,17 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
 UPSTREAM_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerRMSNorm.forward
 UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward
+UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
+
+_EXPECTED_DECODER_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "position_embeddings",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "kwargs",
+)
 
 _EXPECTED_FORWARD_PARAMETERS = (
     "self",
@@ -195,8 +210,66 @@ def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
     return centered_rms_norm(x, self.weight, self.eps)
 
 
+def _is_fusable_centered_norm(module: nn.Module) -> bool:
+    return (
+        type(module) is modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
+        and not module._forward_pre_hooks
+        and not module._forward_hooks
+        and type(module.weight.data) is torch.Tensor
+    )
+
+
+@takes_legacy_cache_names
+def _decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    residual = hidden_states
+    hidden_states = self.input_layernorm(hidden_states)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+
+    if _is_fusable_centered_norm(self.post_attention_layernorm) and _is_fusable_centered_norm(
+        self.pre_feedforward_layernorm
+    ):
+        residual, hidden_states = centered_rms_norm_residual_norm(
+            hidden_states,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+            self.pre_feedforward_layernorm.weight,
+            self.pre_feedforward_layernorm.eps,
+        )
+    else:
+        residual = residual + self.post_attention_layernorm(hidden_states)
+        hidden_states = self.pre_feedforward_layernorm(residual)
+
+    hidden_states = self.mlp(hidden_states)
+
+    if _is_fusable_centered_norm(self.post_feedforward_layernorm):
+        return centered_rms_norm_residual_add(
+            hidden_states,
+            residual,
+            self.post_feedforward_layernorm.weight,
+            self.post_feedforward_layernorm.eps,
+        )
+    return residual + self.post_feedforward_layernorm(hidden_states)
+
+
 def _warm_muse_glimmer_norms(model: nn.Module) -> None:
-    """Compile centered RMSNorm forward and backward on the model's exact width and dtype at load time."""
+    """Compile centered RMSNorm and sandwich residual-norm kernels on the model's exact width and dtype at load time."""
     seen: set[tuple[int, torch.dtype, torch.device]] = set()
     for module in model.modules():
         if not isinstance(module, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm):
@@ -209,9 +282,15 @@ def _warm_muse_glimmer_norms(model: nn.Module) -> None:
             continue
         seen.add(key)
         dummy_x = torch.zeros((2, weight.shape[0]), device=weight.device, dtype=weight.dtype, requires_grad=True)
+        dummy_r = torch.zeros_like(dummy_x, requires_grad=True)
         for grad_w in (False, True):
             dummy_w = torch.zeros_like(weight, requires_grad=grad_w)
             centered_rms_norm(dummy_x, dummy_w, module.eps).sum().backward()
+            centered_rms_norm_residual_add(dummy_x, dummy_r, dummy_w, module.eps).sum().backward()
+            res_mid, mlp_in = centered_rms_norm_residual_norm(
+                dummy_x, dummy_r, dummy_w, module.eps, dummy_w, module.eps
+            )
+            (res_mid.sum() + mlp_in.sum()).backward()
 
 
 def apply_muse_glimmer_patches() -> None:
@@ -231,5 +310,10 @@ def apply_muse_glimmer_patches() -> None:
     if centered.forward is not _centered_rms_norm_forward:
         verify_upstream_parameters(centered.forward, ("self", "x"), "_centered_rms_norm_forward")
         patch_layer_forward(centered, _centered_rms_norm_forward)
+
+    layer = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+    if layer.forward is not _decoder_layer_forward:
+        verify_upstream_parameters(layer.forward, _EXPECTED_DECODER_LAYER_PARAMETERS, "_decoder_layer_forward")
+        patch_layer_forward(layer, _decoder_layer_forward)
 
     register_kernel_warmup(_warm_muse_glimmer_norms)
