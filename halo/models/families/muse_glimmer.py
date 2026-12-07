@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.centered_rms_norm import (
@@ -23,6 +22,7 @@ from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
+from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -228,6 +228,15 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     return fused_lora_linear(self.down_proj, activated)
 
 
+def _is_fusable_weightless_qk_norm(module: nn.Module) -> bool:
+    return (
+        type(module) is modeling_muse_glimmer.MuseGlimmerRMSNorm
+        and not module.with_scale
+        and not module._forward_pre_hooks
+        and not module._forward_hooks
+    )
+
+
 @takes_legacy_cache_names
 def _attention_forward(
     self,
@@ -250,18 +259,22 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    query_states = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape).transpose(1, 2)
-    key_states = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape).transpose(1, 2)
     value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
-
-    query_states = self.qk_norm(query_states) * self.qk_scale_factor
-    key_states = self.qk_norm(key_states)
-
-    if position_embeddings is not None:
-        cos, sin = position_embeddings
-        if query_states.is_cuda and query_states.dtype != torch.float64 and cos.shape[-1] == self.head_dim:
-            query_states, key_states = liger_rotary_pos_emb(query_states, key_states, cos, sin)
-        else:
+    if _is_fusable_weightless_qk_norm(self.qk_norm):
+        q_raw = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+        k_raw = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+        cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+        q_out, k_out = fused_qk_norm_rope(q_raw, k_raw, cos, sin, self.qk_norm.eps, self.qk_scale_factor)
+        # Transpose views over contiguous [B, T, H, D] so FA4's transpose(1, 2) is zero-copy contiguous.
+        query_states = q_out.transpose(1, 2)
+        key_states = k_out.transpose(1, 2)
+    else:
+        query_states = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states = self.qk_norm(query_states) * self.qk_scale_factor
+        key_states = self.qk_norm(key_states)
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
             query_states, key_states = modeling_muse_glimmer.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
     attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -351,18 +364,15 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
             attn_key = (num_q_heads, num_kv_heads, head_dim, wq.dtype, wq.device)
             if attn_key not in seen_attn and num_q_heads > 0 and num_kv_heads > 0:
                 seen_attn.add(attn_key)
-                # Warm both 8 and 16 (divisible by 16) so Triton never recompiles at production seq_lens 1k..32k.
-                for seq_len in (8, 16):
-                    q = torch.zeros(
-                        (1, num_q_heads, seq_len, head_dim), device=wq.device, dtype=wq.dtype, requires_grad=True
-                    )
-                    k = torch.zeros(
-                        (1, num_kv_heads, seq_len, head_dim), device=wq.device, dtype=wq.dtype, requires_grad=True
-                    )
-                    cos = torch.ones((1, seq_len, head_dim), device=wq.device, dtype=wq.dtype)
-                    sin = torch.zeros((1, seq_len, head_dim), device=wq.device, dtype=wq.dtype)
-                    q_rot, k_rot = liger_rotary_pos_emb(q, k, cos, sin)
-                    (q_rot.sum() + k_rot.sum()).backward()
+                warm_fused_qk_norm_rope(
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    wq.device,
+                    wq.dtype,
+                    eps=module.qk_norm.eps,
+                    qk_scale=module.qk_scale_factor,
+                )
 
 
 def _is_fusable_centered_norm(module: nn.Module) -> bool:
