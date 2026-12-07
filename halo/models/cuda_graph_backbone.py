@@ -93,6 +93,14 @@ class StaticBackboneGraphRunner:
         self._grad_may_alias: bool = False
         self._failed_keys: set[tuple] = set()
 
+    @property
+    def has_graph(self) -> bool:
+        return self._graphed_fn is not None
+
+    @property
+    def seen_key(self) -> tuple | None:
+        return self._seen_key
+
     def detach_aliased_grads(self) -> None:
         """Clone any non-None ``p.grad`` that may alias ``make_graphed_callables``'s static grad buffer so
         ``gradient_accumulation_steps > 1`` never overwrites microbatch 1's gradient before ``AccumulateGrad``."""
@@ -124,6 +132,7 @@ class StaticBackboneGraphRunner:
         position_ids: object,
         est_activation_bytes: int,
         extra_kwargs: dict,
+        allow_capture: bool = True,
     ) -> BaseModelOutputWithPast | None:
         """Run the graphed decoder stack and return ``BaseModelOutputWithPast``, or ``None`` to fall back to eager."""
         # Always detach aliased static grads before any replay or fallback.
@@ -203,6 +212,8 @@ class StaticBackboneGraphRunner:
             return None
 
         if self._graphed_key != key or self._graphed_fn is None:
+            if not allow_capture:
+                return None
             # Release any previous shape's private pool BEFORE measuring live_bytes.
             self.clear()
             total_bytes = torch.cuda.get_device_properties(device).total_memory

@@ -26,6 +26,13 @@ from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rop
 from halo.models.cuda_graph_backbone import clear_backbone_graph_runner, get_backbone_graph_runner
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.row_chunked_loss import (
+    count_valid_targets,
+    resolve_row_chunk_size,
+    row_chunked_loss,
+    slice_row_tensor,
+    supports_row_chunking,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 # The forwards transformers ships, before apply_muse_glimmer_patches replaces them.
@@ -40,6 +47,7 @@ UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 _SAC_BUDGET_FRACTION = 0.88
 _SAC_MIN_RESERVE_BYTES = 6 * (1 << 30)
 ATTN_ONLY_CKPT_ATTR = "_halo_checkpoint_attn_only"
+_ROW_CHUNK_GRAPH_MODE_ATTR = "_halo_row_chunk_graph_mode"
 
 _EXPECTED_TEXT_MODEL_PARAMETERS = (
     "self",
@@ -128,6 +136,133 @@ def _should_use_fused_head_loss(
     return _is_fusable_linear_head(model, model.config.text_config.vocab_size)
 
 
+def _estimate_layer_activation_bytes_per_token(config, elem_bytes: int) -> tuple[int, int]:
+    head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
+    q_dim = config.num_attention_heads * head_dim
+    kv_dim = config.num_key_value_heads * head_dim
+    # Calibrated to measured Muse Glimmer 30B LoRA activation footprints (~195 KB/tok MLP, ~135 KB/tok Attn in bf16).
+    mlp_elems = int(4.5 * config.hidden_size + 3.5 * config.intermediate_size)
+    attn_elems = int(6.0 * config.hidden_size + 5.5 * q_dim + 2.5 * kv_dim)
+    return mlp_elems * elem_bytes, attn_elems * elem_bytes
+
+
+def _resolve_muse_glimmer_chunk_rows(
+    model: nn.Module,
+    *,
+    input_ids: torch.Tensor | None,
+    inputs_embeds: torch.Tensor | None,
+) -> int:
+    ref = inputs_embeds if inputs_embeds is not None else input_ids
+    if not isinstance(ref, torch.Tensor) or ref.ndim < 2 or ref.shape[0] <= 1 or not ref.is_cuda:
+        return ref.shape[0] if isinstance(ref, torch.Tensor) and ref.ndim >= 1 else 1
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        return ref.shape[0]
+    text_model = getattr(model.model, "language_model", None)
+    if text_model is None:
+        return ref.shape[0]
+    text_cfg = model.config.text_config
+    elem_bytes = (
+        inputs_embeds.element_size()
+        if isinstance(inputs_embeds, torch.Tensor)
+        else text_model.embed_tokens.weight.element_size()
+    )
+    mlp_bytes, attn_bytes = _estimate_layer_activation_bytes_per_token(text_cfg, elem_bytes)
+    return resolve_row_chunk_size(
+        bsz=ref.shape[0],
+        seq_len=ref.shape[1],
+        bytes_per_token=text_cfg.num_hidden_layers * (mlp_bytes + attn_bytes),
+        total_bytes=torch.cuda.get_device_properties(ref.device).total_memory,
+        live_bytes=torch.cuda.memory_allocated(ref.device),
+        reserve_bytes=_SAC_MIN_RESERVE_BYTES,
+    )
+
+
+def _run_row_chunked_conditional_generation(
+    model: nn.Module,
+    *,
+    chunk_rows: int,
+    input_ids: torch.LongTensor | None,
+    inputs_embeds: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    labels: torch.LongTensor,
+    shift_labels: torch.Tensor | None,
+    kwargs: dict,
+) -> _FusedMuseGlimmerCausalLMOutput:
+    ref = inputs_embeds if inputs_embeds is not None else input_ids
+    bsz = ref.shape[0]
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    num_items_in_batch = kwargs.get("num_items_in_batch")
+    total_valid = count_valid_targets(labels, shift_labels=shift_labels, ignore_index=ignore_index)
+    global_denom = num_items_in_batch if num_items_in_batch is not None else total_valid.clamp_min(1)
+    text_cfg = model.config.text_config
+    text_model = getattr(model.model, "language_model", None)
+    runner = get_backbone_graph_runner(text_model) if text_model is not None else None
+    prev_seen_key = runner.seen_key if runner is not None else None
+
+    chunk_kwargs = {k: v for k, v in kwargs.items() if k not in ("shift_labels", "num_items_in_batch", "ignore_index")}
+    head_device = model.lm_head.weight.device
+    correct_total = torch.zeros((), device=head_device, dtype=torch.float32)
+
+    def _run_chunk(start: int, end: int) -> torch.Tensor:
+        nonlocal correct_total
+        is_remainder = (end - start) < chunk_rows
+        if text_model is not None:
+            if is_remainder:
+                mode = "skip"
+            elif start > 0 and runner is not None and not runner.has_graph and runner.seen_key != prev_seen_key:
+                mode = "defer_capture"
+            else:
+                mode = "normal"
+            setattr(text_model, _ROW_CHUNK_GRAPH_MODE_ATTR, mode)
+        try:
+            c_labels = slice_row_tensor(labels, start, end, bsz)
+            c_shift_labels = slice_row_tensor(shift_labels, start, end, bsz)
+            outputs = model.model(
+                input_ids=slice_row_tensor(input_ids, start, end, bsz),
+                attention_mask=slice_row_tensor(attention_mask, start, end, bsz),
+                position_ids=slice_row_tensor(position_ids, start, end, bsz),
+                inputs_embeds=slice_row_tensor(inputs_embeds, start, end, bsz),
+                use_cache=False,
+                **chunk_kwargs,
+            )
+            loss_c, acc_c = fused_head_cross_entropy(
+                outputs.last_hidden_state,
+                model.lm_head.weight,
+                c_labels,
+                bias=model.lm_head.bias,
+                shift_labels=c_shift_labels,
+                num_items_in_batch=global_denom,
+                ignore_index=ignore_index,
+                logit_scale=text_cfg.output_multiplier,
+                softcap=text_cfg.final_logit_softcapping,
+                return_token_accuracy=True,
+            )
+            if acc_c is not None:
+                with torch.no_grad():
+                    c_valid = count_valid_targets(c_labels, shift_labels=c_shift_labels, ignore_index=ignore_index)
+                    correct_total = correct_total + acc_c.detach().to(head_device, dtype=torch.float32) * c_valid.to(
+                        head_device, dtype=torch.float32
+                    )
+            return loss_c
+        finally:
+            if text_model is not None:
+                setattr(text_model, _ROW_CHUNK_GRAPH_MODE_ATTR, None)
+
+    loss = row_chunked_loss(model, bsz=bsz, chunk_rows=chunk_rows, run_chunk=_run_chunk)
+    token_accuracy = correct_total / total_valid.clamp_min(1).to(head_device, dtype=torch.float32)
+    return _FusedMuseGlimmerCausalLMOutput(
+        loss=loss,
+        logits=None,
+        token_accuracy=token_accuracy,
+        cache=None,
+        hidden_states=None,
+        attentions=None,
+        image_outputs=None,
+        video_outputs=None,
+    )
+
+
 @takes_legacy_cache_names
 def _conditional_generation_forward(
     self,
@@ -176,6 +311,40 @@ def _conditional_generation_forward(
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
+
+    if supports_row_chunking(
+        self,
+        input_ids=input_ids,
+        inputs_embeds=inputs_embeds,
+        labels=labels,
+        shift_labels=shift_labels,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        use_cache=use_cache,
+        logits_to_keep=logits_to_keep,
+        pixel_values=pixel_values,
+        pixel_values_videos=pixel_values_videos,
+        image_grid_thw=image_grid_thw,
+        video_grid_thw=video_grid_thw,
+        mm_encoder_outputs=mm_encoder_outputs,
+        return_dict=return_dict,
+        extra_kwargs=kwargs,
+    ):
+        ref = inputs_embeds if inputs_embeds is not None else input_ids
+        chunk_rows = _resolve_muse_glimmer_chunk_rows(self, input_ids=input_ids, inputs_embeds=inputs_embeds)
+        if chunk_rows < ref.shape[0]:
+            return _run_row_chunked_conditional_generation(
+                self,
+                chunk_rows=chunk_rows,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                labels=labels,
+                shift_labels=shift_labels,
+                kwargs=kwargs,
+            )
 
     outputs = self.model(
         input_ids=input_ids,
@@ -481,14 +650,9 @@ def resolve_sac_layer_counts(
     checkpointing and the next ``k_attn_only`` layers checkpoint only attention while keeping MLP uncheckpointed."""
     if num_layers <= 0 or n_tokens <= 0 or elem_bytes <= 0 or total_bytes <= 0:
         return 0, 0
-    head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
-    q_dim = config.num_attention_heads * head_dim
-    kv_dim = config.num_key_value_heads * head_dim
-    # Calibrated to measured Muse Glimmer 30B LoRA activation footprints (~195 KB/tok MLP, ~135 KB/tok Attn in bf16).
-    mlp_elems = int(4.5 * config.hidden_size + 3.5 * config.intermediate_size)
-    attn_elems = int(6.0 * config.hidden_size + 5.5 * q_dim + 2.5 * kv_dim)
-    bytes_per_mlp = n_tokens * mlp_elems * elem_bytes
-    bytes_per_attn = n_tokens * attn_elems * elem_bytes
+    mlp_per_tok, attn_per_tok = _estimate_layer_activation_bytes_per_token(config, elem_bytes)
+    bytes_per_mlp = n_tokens * mlp_per_tok
+    bytes_per_attn = n_tokens * attn_per_tok
     bytes_per_full = bytes_per_mlp + bytes_per_attn
     if bytes_per_mlp <= 0 or bytes_per_attn <= 0:
         return 0, 0
@@ -553,6 +717,12 @@ def _text_model_forward(self, *args, **kwargs):
     ):
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
+    graph_mode = getattr(self, _ROW_CHUNK_GRAPH_MODE_ATTR, None)
+    runner = get_backbone_graph_runner(self)
+    live_bytes = torch.cuda.memory_allocated(ref_tensor.device)
+    if graph_mode == "skip" and runner.has_graph:
+        live_bytes = max(live_bytes, torch.cuda.memory_reserved(ref_tensor.device))
+
     elem_bytes = (
         inputs_embeds.element_size()
         if isinstance(inputs_embeds, torch.Tensor)
@@ -564,7 +734,7 @@ def _text_model_forward(self, *args, **kwargs):
         n_tokens=ref_tensor.shape[0] * ref_tensor.shape[1],
         elem_bytes=elem_bytes,
         total_bytes=torch.cuda.get_device_properties(ref_tensor.device).total_memory,
-        live_bytes=torch.cuda.memory_allocated(ref_tensor.device),
+        live_bytes=live_bytes,
     )
     if not all(_uses_non_reentrant_checkpoint(layer) for layer in layers):
         k_attn_only = 0
@@ -580,15 +750,12 @@ def _text_model_forward(self, *args, **kwargs):
         layer.gradient_checkpointing = False
         setattr(layer, ATTN_ONLY_CKPT_ATTR, True)
     try:
+        if graph_mode == "skip":
+            return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
         if k_full == len(layers):
-            head_dim = getattr(self.config, "head_dim", None) or (
-                self.config.hidden_size // self.config.num_attention_heads
-            )
-            q_dim = self.config.num_attention_heads * head_dim
-            kv_dim = self.config.num_key_value_heads * head_dim
-            act_elems = int(10.5 * self.config.hidden_size + 3.5 * self.config.intermediate_size + 5.5 * q_dim + 2.5 * kv_dim)
-            est_act_bytes = len(layers) * ref_tensor.shape[0] * ref_tensor.shape[1] * act_elems * elem_bytes
-            graphed_out = get_backbone_graph_runner(self).try_forward(
+            mlp_bytes, attn_bytes = _estimate_layer_activation_bytes_per_token(self.config, elem_bytes)
+            est_act_bytes = len(layers) * ref_tensor.shape[0] * ref_tensor.shape[1] * (mlp_bytes + attn_bytes)
+            graphed_out = runner.try_forward(
                 self,
                 layers,
                 input_ids=input_ids,
@@ -597,6 +764,7 @@ def _text_model_forward(self, *args, **kwargs):
                 position_ids=args[2] if len(args) > 2 else kwargs.get("position_ids"),
                 est_activation_bytes=est_act_bytes,
                 extra_kwargs=kwargs,
+                allow_capture=(graph_mode != "defer_capture"),
             )
             if graphed_out is not None:
                 return graphed_out

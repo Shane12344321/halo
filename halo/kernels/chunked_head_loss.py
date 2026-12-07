@@ -52,7 +52,8 @@ def _chunked_torch_head_ce(
     """Chunked PyTorch reference path (used on CPU or when a logit scale sits over a biased head): computes exact
     fp32 cross-entropy sum and optional token accuracy without materializing ``[N, V]`` logits."""
     chunk_rows = logit_chunk_rows(weight.shape[0])
-    loss_sum = hidden.new_zeros((), dtype=torch.float32)
+    acc_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    loss_sum = hidden.new_zeros((), dtype=acc_dtype)
     correct = hidden.new_zeros((), dtype=torch.float32)
     for start in range(0, hidden.shape[0], chunk_rows):
         end = min(start + chunk_rows, hidden.shape[0])
@@ -62,7 +63,8 @@ def _chunked_torch_head_ce(
         if softcap is not None:
             logits = torch.tanh(logits / softcap) * softcap
         target_chunk = targets[start:end]
-        loss_sum = loss_sum + F.cross_entropy(logits.float(), target_chunk, ignore_index=ignore_index, reduction="sum")
+        logits_ce = logits if logits.dtype == torch.float64 else logits.float()
+        loss_sum = loss_sum + F.cross_entropy(logits_ce, target_chunk, ignore_index=ignore_index, reduction="sum")
         if return_token_accuracy:
             with torch.no_grad():
                 correct = correct + (logits.argmax(dim=-1) == target_chunk).sum().to(torch.float32)
