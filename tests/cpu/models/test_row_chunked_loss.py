@@ -187,11 +187,6 @@ def test_remainder_chunks_exact_parity_and_graph_runner_does_not_thrash():
     labels[4, :4] = LABEL_IGNORE_INDEX
 
     text_model = cand.model.language_model
-    runner = get_backbone_graph_runner(text_model)
-    sentinel_fn = lambda *a: None  # noqa: E731
-    runner._graphed_key = ("main_chunk_shape",)
-    runner._graphed_fn = sentinel_fn
-
     seen_modes: list[tuple[int, str | None]] = []
     orig_model_fwd = cand.model.forward
 
@@ -213,10 +208,50 @@ def test_remainder_chunks_exact_parity_and_graph_runner_does_not_thrash():
         out_cand.loss.backward()
 
         assert seen_modes == [(2, "normal"), (2, "normal"), (1, "skip")]
-        assert runner._graphed_fn is sentinel_fn and runner._graphed_key == ("main_chunk_shape",)
         assert getattr(text_model, muse_glimmer_mod._ROW_CHUNK_GRAPH_MODE_ATTR, None) is None
         assert abs((out_cand.loss - out_ref.loss).item()) <= 1e-12
         _assert_grads_close(ref, cand, atol=1e-12, rtol=1e-12)
+
+        # Verify CUDA-side graph_mode="skip" preserves a captured CUDAGraph and accounts for memory_reserved.
+        runner = get_backbone_graph_runner(text_model)
+        sentinel_fn = lambda *a: None  # noqa: E731
+        runner._graphed_key = ("main_chunk_shape",)
+        runner._graphed_fn = sentinel_fn
+        for layer in text_model.layers:
+            layer.gradient_checkpointing = True
+
+        class _FakeCudaTensor(torch.Tensor):
+            @property
+            def is_cuda(self) -> bool:
+                return True
+
+        fake_ids = torch.zeros((1, 10), dtype=torch.long).as_subclass(_FakeCudaTensor)
+        observed_live: list[int] = []
+        orig_sac = muse_glimmer_mod.resolve_sac_layer_counts
+
+        def _spy_sac(*a, **kw):
+            observed_live.append(kw["live_bytes"])
+            return orig_sac(*a, **kw)
+
+        setattr(text_model, muse_glimmer_mod._ROW_CHUNK_GRAPH_MODE_ATTR, "skip")
+        try:
+            with (
+                patch.object(torch.cuda, "memory_allocated", return_value=60 * GIB),
+                patch.object(torch.cuda, "memory_reserved", return_value=130 * GIB),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=types.SimpleNamespace(total_memory=180 * GIB),
+                ),
+                patch.object(muse_glimmer_mod, "resolve_sac_layer_counts", side_effect=_spy_sac),
+                patch.object(muse_glimmer_mod, "UPSTREAM_TEXT_MODEL_FORWARD", return_value="eager_ok"),
+            ):
+                res = muse_glimmer_mod._text_model_forward(text_model, fake_ids)
+        finally:
+            setattr(text_model, muse_glimmer_mod._ROW_CHUNK_GRAPH_MODE_ATTR, None)
+        assert res == "eager_ok"
+        assert runner._graphed_fn is sentinel_fn and runner._graphed_key == ("main_chunk_shape",)
+        assert observed_live == [130 * GIB]
     finally:
         _restore_all_muse_glimmer_forwards()
 
