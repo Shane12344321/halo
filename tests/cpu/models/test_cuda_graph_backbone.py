@@ -44,7 +44,8 @@ def test_mask_and_position_guards_reject_padding_and_packing():
 def test_decoder_stack_matches_muse_glimmer_text_model_fwd_and_bwd(use_inputs_embeds):
     """``_DecoderStack`` matches ``MuseGlimmerTextModel`` forward and backward across RoPE + NoPE layers."""
     torch.manual_seed(0)
-    ref_cg = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float().train()
+    # On CPU (sdpa), sliding_window >= seq_len makes attention_mask=None match FA2/FA4's native causal windowing.
+    ref_cg = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"], overrides={"sliding_window": 16}).float().train()
     ref_tm = ref_cg.model.language_model
     our_tm = copy.deepcopy(ref_tm)
 
