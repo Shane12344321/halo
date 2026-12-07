@@ -15,6 +15,7 @@ from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul
 from halo.model_loading.model_preparation import apply_family_patches
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
+    UPSTREAM_DECODER_LAYER_FORWARD,
     UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD,
     UPSTREAM_RMS_NORM_FORWARD,
     UPSTREAM_TEXT_ATTENTION_FORWARD,
@@ -47,6 +48,7 @@ def _restore_muse_glimmer_forwards() -> None:
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextAttention, UPSTREAM_TEXT_ATTENTION_FORWARD)
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerRMSNorm, UPSTREAM_RMS_NORM_FORWARD)
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm, UPSTREAM_CENTERED_RMS_NORM_FORWARD)
+    patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextDecoderLayer, UPSTREAM_DECODER_LAYER_FORWARD)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
