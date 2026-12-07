@@ -23,6 +23,7 @@ from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
+from halo.models.cuda_graph_backbone import get_backbone_graph_runner
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -578,6 +579,26 @@ def _text_model_forward(self, *args, **kwargs):
         layer.gradient_checkpointing = False
         setattr(layer, ATTN_ONLY_CKPT_ATTR, True)
     try:
+        if k_full == len(layers):
+            head_dim = getattr(self.config, "head_dim", None) or (
+                self.config.hidden_size // self.config.num_attention_heads
+            )
+            q_dim = self.config.num_attention_heads * head_dim
+            kv_dim = self.config.num_key_value_heads * head_dim
+            act_elems = int(10.5 * self.config.hidden_size + 3.5 * self.config.intermediate_size + 5.5 * q_dim + 2.5 * kv_dim)
+            est_act_bytes = len(layers) * ref_tensor.shape[0] * ref_tensor.shape[1] * act_elems * elem_bytes
+            graphed_out = get_backbone_graph_runner(self).try_forward(
+                self,
+                layers,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=args[1] if len(args) > 1 else kwargs.get("attention_mask"),
+                position_ids=args[2] if len(args) > 2 else kwargs.get("position_ids"),
+                est_activation_bytes=est_act_bytes,
+                extra_kwargs=kwargs,
+            )
+            if graphed_out is not None:
+                return graphed_out
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
     finally:
         for layer in full_layers:
