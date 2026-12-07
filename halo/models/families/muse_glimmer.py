@@ -36,7 +36,7 @@ UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenter
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
 UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 
-_SAC_BUDGET_FRACTION = 0.90
+_SAC_BUDGET_FRACTION = 0.88
 _SAC_MIN_RESERVE_BYTES = 6 * (1 << 30)
 ATTN_ONLY_CKPT_ATTR = "_halo_checkpoint_attn_only"
 
@@ -385,6 +385,16 @@ def _is_fusable_centered_norm(module: nn.Module) -> bool:
     )
 
 
+def _uses_non_reentrant_checkpoint(layer: nn.Module) -> bool:
+    """True only when ``layer._gradient_checkpointing_func`` explicitly configures ``use_reentrant=False``."""
+    fn = getattr(layer, "_gradient_checkpointing_func", None)
+    while fn is not None:
+        if isinstance(fn, functools.partial) and fn.keywords and fn.keywords.get("use_reentrant") is False:
+            return True
+        fn = getattr(fn, "__wrapped__", None) or (fn.func if isinstance(fn, functools.partial) else None)
+    return False
+
+
 @takes_legacy_cache_names
 def _decoder_layer_forward(
     self,
@@ -401,7 +411,7 @@ def _decoder_layer_forward(
         getattr(self, ATTN_ONLY_CKPT_ATTR, False)
         and self.training
         and cache is None
-        and getattr(self, "_gradient_checkpointing_func", None) is not None
+        and _uses_non_reentrant_checkpoint(self)
     ):
 
         def _attn_block(h, pos_emb, attn_mask, pos_ids):
@@ -554,6 +564,8 @@ def _text_model_forward(self, *args, **kwargs):
         total_bytes=torch.cuda.get_device_properties(ref_tensor.device).total_memory,
         live_bytes=torch.cuda.memory_allocated(ref_tensor.device),
     )
+    if not all(_uses_non_reentrant_checkpoint(layer) for layer in layers):
+        k_attn_only = 0
     k_total = k_full + k_attn_only
     if k_total <= 0:
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
