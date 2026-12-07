@@ -23,7 +23,7 @@ from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
-from halo.models.cuda_graph_backbone import get_backbone_graph_runner
+from halo.models.cuda_graph_backbone import clear_backbone_graph_runner, get_backbone_graph_runner
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -542,6 +542,7 @@ def _text_model_forward(self, *args, **kwargs):
         or ref_tensor.ndim < 2
         or (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
     ):
+        clear_backbone_graph_runner(self)
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
     layers = list(self.layers[: self.config.num_hidden_layers])
@@ -599,6 +600,8 @@ def _text_model_forward(self, *args, **kwargs):
             )
             if graphed_out is not None:
                 return graphed_out
+        else:
+            clear_backbone_graph_runner(self)
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
     finally:
         for layer in full_layers:
