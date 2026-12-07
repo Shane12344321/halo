@@ -70,9 +70,7 @@ def _qk_norm_rope_fwd_kernel(
     y1 = x1 * s
 
     if HAS_ROPE:
-        t = pid_bt % T
-        b = pid_bt // T
-        cos_bt = (b if cos_batch > 1 else 0) * T + t
+        cos_bt = tl.where(cos_batch > 1, pid_bt, pid_bt % T)
         c0 = tl.load(cos_ptr + cos_bt * stride_cos_bt + offs, mask=mask, other=1.0).to(tl.float32)
         c1 = tl.load(cos_ptr + cos_bt * stride_cos_bt + HALF_D + offs, mask=mask, other=1.0).to(tl.float32)
         s0 = tl.load(sin_ptr + cos_bt * stride_sin_bt + offs, mask=mask, other=0.0).to(tl.float32)
@@ -147,9 +145,7 @@ def _qk_norm_rope_bwd_kernel(
     do1 = tl.load(base_do + HALF_D + offs, mask=mask, other=0.0).to(tl.float32)
 
     if HAS_ROPE:
-        t = pid_bt % T
-        b = pid_bt // T
-        cos_bt = (b if cos_batch > 1 else 0) * T + t
+        cos_bt = tl.where(cos_batch > 1, pid_bt, pid_bt % T)
         c0 = tl.load(cos_ptr + cos_bt * stride_cos_bt + offs, mask=mask, other=1.0).to(tl.float32)
         c1 = tl.load(cos_ptr + cos_bt * stride_cos_bt + HALF_D + offs, mask=mask, other=1.0).to(tl.float32)
         s0 = tl.load(sin_ptr + cos_bt * stride_sin_bt + offs, mask=mask, other=0.0).to(tl.float32)
