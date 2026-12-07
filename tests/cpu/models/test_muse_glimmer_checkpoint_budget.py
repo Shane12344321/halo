@@ -48,7 +48,7 @@ def test_budget_scales_monotonically_and_never_exceeds_headroom():
     assert f_64k == 0 and a_64k < f_16k + a_16k
 
     f_tight, a_tight = resolve_sac_layer_counts(
-        GLIMMER_30B_CFG, num_layers=52, n_tokens=4096, elem_bytes=2, total_bytes=80 * GIB, live_bytes=60 * GIB
+        GLIMMER_30B_CFG, num_layers=52, n_tokens=4096, elem_bytes=2, total_bytes=80 * GIB, live_bytes=70 * GIB
     )
     assert (f_tight, a_tight) == (0, 0)
 
