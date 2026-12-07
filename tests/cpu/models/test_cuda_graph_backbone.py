@@ -116,17 +116,17 @@ def test_adapter_state_detects_disable_merge_and_active_switch():
     peft_mod = get_peft_model(base, LoraConfig(r=2, lora_alpha=4, target_modules=["0"]))
     layer = peft_mod.base_model.model[0]
 
-    s_default = _resolve_adapter_state([peft_mod])
+    s_default = _resolve_adapter_state([layer])
     assert s_default is not None and len(s_default) == 1
 
     layer.enable_adapters(False)
-    assert _resolve_adapter_state([peft_mod]) is None
+    assert _resolve_adapter_state([layer]) is None
     layer.enable_adapters(True)
 
     layer.merge()
-    assert _resolve_adapter_state([peft_mod]) is None
+    assert _resolve_adapter_state([layer]) is None
     layer.unmerge()
-    assert _resolve_adapter_state([peft_mod]) == s_default
+    assert _resolve_adapter_state([layer]) == s_default
 
 
 def test_runner_clears_graph_on_fallback_and_heterogeneous_rope_theta():
