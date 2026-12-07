@@ -355,15 +355,11 @@ def test_refusal_and_fallback_guards_cover_every_unsafe_case():
     # Baseline eligible call.
     assert supports_row_chunking(model, input_ids=ids, inputs_embeds=None, labels=labels)
 
-    # Benign transformers enable_input_require_grads hook on embed_tokens is allowed.
-    def make_inputs_require_grad(module, inp, out):
-        out.requires_grad_(True)
-
-    handle = model.embed.register_forward_hook(make_inputs_require_grad)
-    try:
-        assert supports_row_chunking(model, input_ids=ids, inputs_embeds=None, labels=labels)
-    finally:
-        handle.remove()
+    # Real transformers enable_input_require_grads() hook on MuseGlimmerForConditionalGeneration is allowed.
+    mg_model = _build_tiny_muse_glimmer(dtype=torch.float32)
+    mg_model.enable_input_require_grads()
+    mg_ids = torch.randint(0, mg_model.config.text_config.vocab_size, (4, 8))
+    assert supports_row_chunking(mg_model, input_ids=mg_ids, inputs_embeds=None, labels=mg_ids.clone())
 
     # Any other forward or backward hook disables row chunking.
     h_fwd = model.proj.register_forward_hook(lambda m, i, o: o)

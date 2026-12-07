@@ -37,19 +37,26 @@ def _is_pipeline_stage(model: nn.Module) -> bool:
     return hasattr(model, "is_first") and hasattr(model, "is_last") and hasattr(model, "_layer_offset")
 
 
-def _is_input_require_grads_hook(hook: object) -> bool:
-    return getattr(hook, "__name__", None) == "make_inputs_require_grad"
+_INPUT_REQUIRE_GRADS_HOOK_NAMES = frozenset({"make_inputs_require_grad", "make_inputs_require_grads"})
+
+
+def _is_input_require_grads_hook(hook_id: int, hook: object, model: nn.Module) -> bool:
+    handle = getattr(model, "_require_grads_hook", None)
+    if handle is not None and getattr(handle, "id", None) == hook_id:
+        return True
+    return getattr(hook, "__name__", None) in _INPUT_REQUIRE_GRADS_HOOK_NAMES
 
 
 def _has_blocking_hooks(model: nn.Module) -> bool:
     """True when any module in ``model`` carries forward/backward hooks that may expect full-batch activations,
-    ignoring transformers' benign ``make_inputs_require_grad`` hook on input embeddings."""
+    ignoring transformers' benign ``enable_input_require_grads`` hook on input embeddings."""
     embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
     for module in model.modules():
         if module._forward_pre_hooks or module._backward_pre_hooks or module._backward_hooks:
             return True
         if module._forward_hooks and (
-            module is not embed or not all(_is_input_require_grads_hook(h) for h in module._forward_hooks.values())
+            module is not embed
+            or not all(_is_input_require_grads_hook(hid, h, model) for hid, h in module._forward_hooks.items())
         ):
             return True
     return False
