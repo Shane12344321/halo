@@ -2,6 +2,7 @@
 """Unit tests for ``StaticBackboneGraphRunner`` guards: padded masks, packed positions, hooks, and non-flash
 backends all fall back cleanly to eager."""
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -53,4 +54,4 @@ def test_runner_returns_none_on_cpu_and_caches_per_model():
 
 
 if __name__ == "__main__":
-    raise SystemExit(0)
+    raise SystemExit(pytest.main([__file__, "-v"]))
