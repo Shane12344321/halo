@@ -207,7 +207,7 @@ def test_remainder_chunks_exact_parity_and_graph_runner_does_not_thrash():
             out_cand = cand(input_ids=input_ids, labels=labels, skip_logits=True)
         out_cand.loss.backward()
 
-        assert seen_modes == [(2, "normal"), (2, "normal"), (1, "skip")]
+        assert seen_modes == [(2, "defer_capture"), (2, "defer_capture"), (1, "skip")]
         assert getattr(text_model, muse_glimmer_mod._ROW_CHUNK_GRAPH_MODE_ATTR, None) is None
         assert abs((out_cand.loss - out_ref.loss).item()) <= 1e-12
         _assert_grads_close(ref, cand, atol=1e-12, rtol=1e-12)

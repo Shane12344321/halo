@@ -177,6 +177,84 @@ def _resolve_muse_glimmer_chunk_rows(
     )
 
 
+def _maybe_prepare_row_chunk_graph(
+    text_model: nn.Module | None,
+    *,
+    chunk_rows: int,
+    bsz: int,
+    input_ids: torch.Tensor | None,
+    inputs_embeds: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    chunk_kwargs: dict,
+) -> None:
+    """Capture the CUDAGraph for ``(chunk_rows, seq_len)`` before entering ``RowChunkedLoss.apply`` so no outer
+    ``AccumulateGrad`` node sits on the default stream during ``make_graphed_callables``."""
+    if text_model is None:
+        return
+    ref = inputs_embeds if inputs_embeds is not None else input_ids
+    if not isinstance(ref, torch.Tensor) or not ref.is_cuda or ref.ndim < 2:
+        return
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        return
+    runner = get_backbone_graph_runner(text_model)
+    seq_len = ref.shape[1]
+    seen_key = runner.seen_key
+    if seen_key is None or seen_key[0] != chunk_rows or seen_key[1] != seq_len:
+        return
+    if runner.has_graph and runner.graphed_key is not None and runner.graphed_key[:2] == (chunk_rows, seq_len):
+        return
+    layers = list(text_model.layers[: text_model.config.num_hidden_layers])
+    if (
+        not layers
+        or not all(getattr(layer, "gradient_checkpointing", False) for layer in layers)
+        or any(hasattr(layer, "_get_fsdp_state") for layer in layers)
+    ):
+        return
+    elem_bytes = (
+        inputs_embeds.element_size()
+        if isinstance(inputs_embeds, torch.Tensor)
+        else text_model.embed_tokens.weight.element_size()
+    )
+    k_full, _ = resolve_sac_layer_counts(
+        text_model.config,
+        num_layers=len(layers),
+        n_tokens=chunk_rows * seq_len,
+        elem_bytes=elem_bytes,
+        total_bytes=torch.cuda.get_device_properties(ref.device).total_memory,
+        live_bytes=torch.cuda.memory_allocated(ref.device),
+    )
+    if k_full != len(layers):
+        return
+    c_input_ids = slice_row_tensor(input_ids, 0, chunk_rows, bsz)
+    c_inputs_embeds = slice_row_tensor(inputs_embeds, 0, chunk_rows, bsz)
+    with torch.no_grad():
+        h_probe = text_model.embed_tokens(c_input_ids) if c_inputs_embeds is None else c_inputs_embeds
+    embed_requires_grad = (c_inputs_embeds is not None and c_inputs_embeds.requires_grad) or (
+        c_inputs_embeds is None
+        and (text_model.embed_tokens.weight.requires_grad or bool(text_model.embed_tokens._forward_hooks))
+    )
+    h_probe = h_probe.detach().requires_grad_(embed_requires_grad)
+    mlp_bytes, attn_bytes = _estimate_layer_activation_bytes_per_token(text_model.config, elem_bytes)
+    est_act_bytes = len(layers) * chunk_rows * seq_len * (mlp_bytes + attn_bytes)
+    for layer in layers:
+        layer.gradient_checkpointing = False
+    try:
+        runner.try_capture(
+            text_model,
+            layers,
+            input_ids=None,
+            inputs_embeds=h_probe,
+            attention_mask=slice_row_tensor(attention_mask, 0, chunk_rows, bsz),
+            position_ids=slice_row_tensor(position_ids, 0, chunk_rows, bsz),
+            est_activation_bytes=est_act_bytes,
+            extra_kwargs=chunk_kwargs,
+        )
+    finally:
+        for layer in layers:
+            layer.gradient_checkpointing = True
+
+
 def _run_row_chunked_conditional_generation(
     model: nn.Module,
     *,
@@ -197,10 +275,18 @@ def _run_row_chunked_conditional_generation(
     global_denom = num_items_in_batch if num_items_in_batch is not None else total_valid.clamp_min(1)
     text_cfg = model.config.text_config
     text_model = getattr(model.model, "language_model", None)
-    runner = get_backbone_graph_runner(text_model) if text_model is not None else None
-    prev_seen_key = runner.seen_key if runner is not None else None
 
     chunk_kwargs = {k: v for k, v in kwargs.items() if k not in ("shift_labels", "num_items_in_batch", "ignore_index")}
+    _maybe_prepare_row_chunk_graph(
+        text_model,
+        chunk_rows=chunk_rows,
+        bsz=bsz,
+        input_ids=input_ids,
+        inputs_embeds=inputs_embeds,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        chunk_kwargs=chunk_kwargs,
+    )
     head_device = model.lm_head.weight.device
     correct_total = torch.zeros((), device=head_device, dtype=torch.float32)
 
@@ -208,13 +294,9 @@ def _run_row_chunked_conditional_generation(
         nonlocal correct_total
         is_remainder = (end - start) < chunk_rows
         if text_model is not None:
-            if is_remainder:
-                mode = "skip"
-            elif start > 0 and runner is not None and not runner.has_graph and runner.seen_key != prev_seen_key:
-                mode = "defer_capture"
-            else:
-                mode = "normal"
-            setattr(text_model, _ROW_CHUNK_GRAPH_MODE_ATTR, mode)
+            # Never call make_graphed_callables inside RowChunkedLoss.forward (outer AccumulateGrad nodes are live);
+            # _maybe_prepare_row_chunk_graph handles capture outside RowChunkedLoss.apply.
+            setattr(text_model, _ROW_CHUNK_GRAPH_MODE_ATTR, "skip" if is_remainder else "defer_capture")
         try:
             c_labels = slice_row_tensor(labels, start, end, bsz)
             c_shift_labels = slice_row_tensor(shift_labels, start, end, bsz)

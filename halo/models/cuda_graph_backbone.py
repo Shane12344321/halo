@@ -101,6 +101,10 @@ class StaticBackboneGraphRunner:
     def seen_key(self) -> tuple | None:
         return self._seen_key
 
+    @property
+    def graphed_key(self) -> tuple | None:
+        return self._graphed_key
+
     def detach_aliased_grads(self) -> None:
         """Clone any non-None ``p.grad`` that may alias ``make_graphed_callables``'s static grad buffer so
         ``gradient_accumulation_steps > 1`` never overwrites microbatch 1's gradient before ``AccumulateGrad``."""
@@ -121,7 +125,7 @@ class StaticBackboneGraphRunner:
         if had_graph and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def try_forward(
+    def _resolve_graph_inputs(
         self,
         text_model: nn.Module,
         layers: Sequence[nn.Module],
@@ -130,58 +134,47 @@ class StaticBackboneGraphRunner:
         inputs_embeds: torch.Tensor | None,
         attention_mask: object,
         position_ids: object,
-        est_activation_bytes: int,
         extra_kwargs: dict,
-        allow_capture: bool = True,
-    ) -> BaseModelOutputWithPast | None:
-        """Run the graphed decoder stack and return ``BaseModelOutputWithPast``, or ``None`` to fall back to eager."""
-        # Always detach aliased static grads before any replay or fallback.
-        self.detach_aliased_grads()
+        clear_on_reject: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple, tuple[float, ...], int, int, torch.device] | None:
+        def _reject():
+            if clear_on_reject:
+                self.clear()
+            return None
 
         if (input_ids is None) ^ (inputs_embeds is not None):
-            self.clear()
-            return None
+            return _reject()
         if extra_kwargs.get("output_attentions") or extra_kwargs.get("output_hidden_states"):
-            self.clear()
-            return None
+            return _reject()
         if extra_kwargs.get("return_dict") is False:
-            self.clear()
-            return None
+            return _reject()
         if getattr(text_model.config, "_attn_implementation", None) not in _FLASH_ATTENTION_IMPLS:
-            self.clear()
-            return None
+            return _reject()
         if _has_hooks(text_model.norm) or any(_has_hooks(layer) for layer in layers):
-            self.clear()
-            return None
+            return _reject()
 
-        thetas = text_model.config.layer_rope_theta[: len(layers)]
+        thetas = tuple(text_model.config.layer_rope_theta[: len(layers)])
         if len({theta for theta in thetas if theta}) > 1:
-            self.clear()
-            return None
+            return _reject()
 
         ref = inputs_embeds if inputs_embeds is not None else input_ids
         if ref is None or not ref.is_cuda or ref.ndim < 2:
-            self.clear()
-            return None
+            return _reject()
         bsz, seq_len = ref.shape[0], ref.shape[1]
         device = ref.device
 
         if not _is_standard_unpadded_mask(attention_mask, bsz, seq_len):
-            self.clear()
-            return None
+            return _reject()
         if not _is_standard_sequential_positions(position_ids, bsz, seq_len, device):
-            self.clear()
-            return None
+            return _reject()
 
         adapter_state = _resolve_adapter_state((*layers, text_model.norm))
         if adapter_state is None:
-            self.clear()
-            return None
+            return _reject()
 
         hidden_states = text_model.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         if not hidden_states.is_cuda or hidden_states.dtype == torch.float64:
-            self.clear()
-            return None
+            return _reject()
 
         pos = torch.arange(seq_len, device=device).unsqueeze(0)
         cos, sin = text_model.rotary_emb(hidden_states, pos)
@@ -201,6 +194,142 @@ class StaticBackboneGraphRunner:
             trainable_ids,
             adapter_state,
         )
+        return hidden_states, cos, sin, key, thetas, bsz, seq_len, device
+
+    def _capture_graph(
+        self,
+        text_model: nn.Module,
+        layers: Sequence[nn.Module],
+        *,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        key: tuple,
+        thetas: tuple[float, ...],
+        bsz: int,
+        seq_len: int,
+        device: torch.device,
+        est_activation_bytes: int,
+    ) -> bool:
+        # Release any previous shape's private pool BEFORE measuring live_bytes.
+        self.clear()
+        total_bytes = torch.cuda.get_device_properties(device).total_memory
+        live_bytes = torch.cuda.memory_allocated(device)
+        if live_bytes + est_activation_bytes > int(total_bytes * _GRAPH_MEMORY_FRACTION):
+            self._failed_keys.add(key)
+            return False
+
+        has_rope = tuple(bool(theta) for theta in thetas)
+        stack = _DecoderStack(layers, text_model.norm, has_rope)
+        stack_trainable = tuple(p for p in stack.parameters() if p.requires_grad)
+        saved_grads = [p.grad.clone() if p.grad is not None else None for p in stack_trainable]
+        for p in stack_trainable:
+            p.grad = None
+
+        h_sample = hidden_states.detach().clone().requires_grad_(hidden_states.requires_grad)
+        cos_sample = cos.detach().clone()
+        sin_sample = sin.detach().clone()
+
+        try:
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+            graphed = torch.cuda.make_graphed_callables(
+                stack,
+                (h_sample, cos_sample, sin_sample),
+                num_warmup_iters=2,
+                allow_unused_input=True,
+            )
+        except (RuntimeError, torch.AcceleratorError) as exc:
+            self._failed_keys.add(key)
+            if is_global_main_process():
+                logger.warning("CUDAGraph capture skipped for shape (%d, %d): %s", bsz, seq_len, exc)
+            return False
+        finally:
+            for p, g in zip(stack_trainable, saved_grads, strict=True):
+                p.grad = g
+
+        self._graphed_key = key
+        self._graphed_fn = graphed
+        self._graphed_params = stack_trainable
+        return True
+
+    def try_capture(
+        self,
+        text_model: nn.Module,
+        layers: Sequence[nn.Module],
+        *,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        attention_mask: object,
+        position_ids: object,
+        est_activation_bytes: int,
+        extra_kwargs: dict,
+    ) -> bool:
+        """Capture a previously seen shape outside any outer ``autograd.Function`` (so no ``AccumulateGrad`` node
+        is bound to the default stream during ``make_graphed_callables``). Returns True when a matching graph is ready."""
+        self.detach_aliased_grads()
+        resolved = self._resolve_graph_inputs(
+            text_model,
+            layers,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            extra_kwargs=extra_kwargs,
+            clear_on_reject=False,
+        )
+        if resolved is None:
+            return False
+        hidden_states, cos, sin, key, thetas, bsz, seq_len, device = resolved
+        if key in self._failed_keys or self._seen_key != key:
+            return False
+        if self._graphed_key == key and self._graphed_fn is not None:
+            return True
+        return self._capture_graph(
+            text_model,
+            layers,
+            hidden_states=hidden_states,
+            cos=cos,
+            sin=sin,
+            key=key,
+            thetas=thetas,
+            bsz=bsz,
+            seq_len=seq_len,
+            device=device,
+            est_activation_bytes=est_activation_bytes,
+        )
+
+    def try_forward(
+        self,
+        text_model: nn.Module,
+        layers: Sequence[nn.Module],
+        *,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        attention_mask: object,
+        position_ids: object,
+        est_activation_bytes: int,
+        extra_kwargs: dict,
+        allow_capture: bool = True,
+    ) -> BaseModelOutputWithPast | None:
+        """Run the graphed decoder stack and return ``BaseModelOutputWithPast``, or ``None`` to fall back to eager."""
+        # Always detach aliased static grads before any replay or fallback.
+        self.detach_aliased_grads()
+
+        resolved = self._resolve_graph_inputs(
+            text_model,
+            layers,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            extra_kwargs=extra_kwargs,
+            clear_on_reject=True,
+        )
+        if resolved is None:
+            return None
+        hidden_states, cos, sin, key, thetas, bsz, seq_len, device = resolved
+
         if key in self._failed_keys:
             self.clear()
             return None
@@ -214,46 +343,20 @@ class StaticBackboneGraphRunner:
         if self._graphed_key != key or self._graphed_fn is None:
             if not allow_capture:
                 return None
-            # Release any previous shape's private pool BEFORE measuring live_bytes.
-            self.clear()
-            total_bytes = torch.cuda.get_device_properties(device).total_memory
-            live_bytes = torch.cuda.memory_allocated(device)
-            if live_bytes + est_activation_bytes > int(total_bytes * _GRAPH_MEMORY_FRACTION):
-                self._failed_keys.add(key)
+            if not self._capture_graph(
+                text_model,
+                layers,
+                hidden_states=hidden_states,
+                cos=cos,
+                sin=sin,
+                key=key,
+                thetas=thetas,
+                bsz=bsz,
+                seq_len=seq_len,
+                device=device,
+                est_activation_bytes=est_activation_bytes,
+            ):
                 return None
-
-            has_rope = tuple(bool(theta) for theta in thetas)
-            stack = _DecoderStack(layers, text_model.norm, has_rope)
-            stack_trainable = tuple(p for p in stack.parameters() if p.requires_grad)
-            saved_grads = [p.grad.clone() if p.grad is not None else None for p in stack_trainable]
-            for p in stack_trainable:
-                p.grad = None
-
-            h_sample = hidden_states.detach().clone().requires_grad_(hidden_states.requires_grad)
-            cos_sample = cos.detach().clone()
-            sin_sample = sin.detach().clone()
-
-            try:
-                torch.cuda.synchronize(device)
-                torch.cuda.empty_cache()
-                graphed = torch.cuda.make_graphed_callables(
-                    stack,
-                    (h_sample, cos_sample, sin_sample),
-                    num_warmup_iters=2,
-                    allow_unused_input=True,
-                )
-            except (RuntimeError, torch.AcceleratorError) as exc:
-                self._failed_keys.add(key)
-                if is_global_main_process():
-                    logger.warning("CUDAGraph capture skipped for shape (%d, %d): %s", bsz, seq_len, exc)
-                return None
-            finally:
-                for p, g in zip(stack_trainable, saved_grads, strict=True):
-                    p.grad = g
-
-            self._graphed_key = key
-            self._graphed_fn = graphed
-            self._graphed_params = stack_trainable
 
         out = self._graphed_fn(hidden_states, cos, sin)
         self._grad_may_alias = True
