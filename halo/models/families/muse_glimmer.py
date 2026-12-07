@@ -4,6 +4,7 @@ attention output sigmoid gating, each warmed at model load so no kernel compiles
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -33,6 +34,21 @@ UPSTREAM_TEXT_ATTENTION_FORWARD = modeling_muse_glimmer.MuseGlimmerTextAttention
 UPSTREAM_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerRMSNorm.forward
 UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
+UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
+
+_SAC_BUDGET_FRACTION = 0.85
+_SAC_MIN_RESERVE_BYTES = 10 * (1 << 30)
+
+_EXPECTED_TEXT_MODEL_PARAMETERS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "use_cache",
+    "kwargs",
+)
 
 _EXPECTED_DECODER_LAYER_PARAMETERS = (
     "self",
@@ -407,6 +423,87 @@ def _decoder_layer_forward(
     return residual + self.post_feedforward_layernorm(hidden_states)
 
 
+def resolve_uncheckpointed_layer_count(
+    config,
+    *,
+    num_layers: int,
+    n_tokens: int,
+    elem_bytes: int,
+    total_bytes: int,
+    live_bytes: int,
+) -> int:
+    """How many trailing decoder layers may skip activation checkpointing within the live device VRAM budget."""
+    if num_layers <= 0 or n_tokens <= 0 or elem_bytes <= 0 or total_bytes <= 0:
+        return 0
+    head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
+    q_dim = config.num_attention_heads * head_dim
+    kv_dim = config.num_key_value_heads * head_dim
+    elems_per_tok = int(13.5 * config.hidden_size + 4.5 * config.intermediate_size + 7.5 * q_dim + 3.0 * kv_dim)
+    bytes_per_layer = n_tokens * elems_per_tok * elem_bytes
+    if bytes_per_layer <= 0:
+        return 0
+    ceiling = int(total_bytes * _SAC_BUDGET_FRACTION)
+    reserve = max(_SAC_MIN_RESERVE_BYTES, 2 * bytes_per_layer)
+    avail = ceiling - live_bytes - reserve
+    if avail <= 0:
+        return 0
+    return min(num_layers, avail // bytes_per_layer)
+
+
+@functools.wraps(UPSTREAM_TEXT_MODEL_FORWARD)
+def _text_model_forward(self, *args, **kwargs):
+    input_ids = args[0] if args else kwargs.get("input_ids")
+    inputs_embeds = kwargs.get("inputs_embeds")
+    use_cache = kwargs.get("use_cache")
+    cache = kwargs.get("cache") if kwargs.get("cache") is not None else kwargs.get("past_key_values")
+    ref_tensor = inputs_embeds if isinstance(inputs_embeds, torch.Tensor) else input_ids
+
+    if (
+        not self.training
+        or not torch.is_grad_enabled()
+        or use_cache
+        or cache is not None
+        or not isinstance(ref_tensor, torch.Tensor)
+        or not ref_tensor.is_cuda
+        or ref_tensor.ndim < 2
+        or (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
+    ):
+        return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+
+    layers = list(self.layers[: self.config.num_hidden_layers])
+    if (
+        not layers
+        or not all(getattr(layer, "gradient_checkpointing", False) for layer in layers)
+        or any(hasattr(layer, "_get_fsdp_state") for layer in layers)
+    ):
+        return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+
+    elem_bytes = (
+        inputs_embeds.element_size()
+        if isinstance(inputs_embeds, torch.Tensor)
+        else self.embed_tokens.weight.element_size()
+    )
+    k = resolve_uncheckpointed_layer_count(
+        self.config,
+        num_layers=len(layers),
+        n_tokens=ref_tensor.shape[0] * ref_tensor.shape[1],
+        elem_bytes=elem_bytes,
+        total_bytes=torch.cuda.get_device_properties(ref_tensor.device).total_memory,
+        live_bytes=torch.cuda.memory_allocated(ref_tensor.device),
+    )
+    if k <= 0:
+        return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+
+    uncheckpointed = layers[len(layers) - k :]
+    for layer in uncheckpointed:
+        layer.gradient_checkpointing = False
+    try:
+        return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+    finally:
+        for layer in uncheckpointed:
+            layer.gradient_checkpointing = True
+
+
 def _warm_muse_glimmer_norms(model: nn.Module) -> None:
     """Compile centered RMSNorm and sandwich residual-norm kernels on the model's exact width and dtype at load time."""
     seen: set[tuple[int, torch.dtype, torch.device]] = set()
@@ -464,6 +561,11 @@ def apply_muse_glimmer_patches() -> None:
     if layer.forward is not _decoder_layer_forward:
         verify_upstream_parameters(layer.forward, _EXPECTED_DECODER_LAYER_PARAMETERS, "_decoder_layer_forward")
         patch_layer_forward(layer, _decoder_layer_forward)
+
+    text_model = modeling_muse_glimmer.MuseGlimmerTextModel
+    if text_model.forward is not _text_model_forward:
+        verify_upstream_parameters(text_model.forward, _EXPECTED_TEXT_MODEL_PARAMETERS, "_text_model_forward")
+        patch_layer_forward(text_model, _text_model_forward)
 
     register_kernel_warmup(_warm_muse_glimmer_kernels)
     register_kernel_warmup(_warm_muse_glimmer_norms)
