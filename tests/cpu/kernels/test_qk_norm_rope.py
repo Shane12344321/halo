@@ -58,13 +58,37 @@ def test_fused_qk_norm_rope_matches_reference_forward_and_backward(dtype, use_ro
     torch.testing.assert_close(qo_ours, qo_ref, atol=atol, rtol=rtol)
     torch.testing.assert_close(ko_ours, ko_ref, atol=atol, rtol=rtol)
 
-    (qo_ref * dq_up).sum().backward()
-    (ko_ref * dk_up).sum().backward()
-    (qo_ours * dq_up).sum().backward()
-    (ko_ours * dk_up).sum().backward()
+    ((qo_ref * dq_up).sum() + (ko_ref * dk_up).sum()).backward()
+    ((qo_ours * dq_up).sum() + (ko_ours * dk_up).sum()).backward()
 
     torch.testing.assert_close(q_ours.grad, q_ref.grad, atol=atol, rtol=rtol)
     torch.testing.assert_close(k_ours.grad, k_ref.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("only_output", ["q", "k"])
+def test_fused_qk_norm_rope_single_output_backward(only_output):
+    """Backward through only Q or only K (where the other grad_output is None) produces exact gradients."""
+    torch.manual_seed(29)
+    q_ref = torch.randn(2, 7, 4, 32, requires_grad=True)
+    k_ref = torch.randn(2, 7, 2, 32, requires_grad=True)
+    q_ours = q_ref.detach().clone().requires_grad_(True)
+    k_ours = k_ref.detach().clone().requires_grad_(True)
+    angles = torch.randn(1, 7, 32)
+    cos, sin = torch.cos(angles), torch.sin(angles)
+
+    qo_ref, ko_ref = _reference_qk_norm_rope(q_ref, k_ref, cos, sin, 1e-5, 3.87)
+    qo_ours, ko_ours = fused_qk_norm_rope(q_ours, k_ours, cos, sin, 1e-5, 3.87)
+
+    if only_output == "q":
+        qo_ref.sum().backward()
+        qo_ours.sum().backward()
+        torch.testing.assert_close(q_ours.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
+        assert k_ours.grad is None or torch.equal(k_ours.grad, torch.zeros_like(k_ours))
+    else:
+        ko_ref.sum().backward()
+        ko_ours.sum().backward()
+        torch.testing.assert_close(k_ours.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
+        assert q_ours.grad is None or torch.equal(q_ours.grad, torch.zeros_like(q_ours))
 
 
 if __name__ == "__main__":

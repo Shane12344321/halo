@@ -241,12 +241,21 @@ class _FusedQKNormRopeFn(torch.autograd.Function):
         return q_out, k_out
 
     @staticmethod
-    def backward(ctx, dq_out: torch.Tensor, dk_out: torch.Tensor):
+    def backward(ctx, dq_out: torch.Tensor | None, dk_out: torch.Tensor | None):
         q_2d, k_2d, cos_c, sin_c, rstd_q, rstd_k = ctx.saved_tensors
         bsz, seq_len, cos_batch, h_q, h_kv, head_dim, half_d, block_half, has_rope, qk_scale = ctx.meta
+        needs_q, needs_k = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not needs_q and not needs_k:
+            return None, None, None, None, None, None
 
-        dqo_c = dq_out if dq_out.stride(-1) == 1 else dq_out.contiguous()
-        dko_c = dk_out if dk_out.stride(-1) == 1 else dk_out.contiguous()
+        if dq_out is None:
+            dqo_c = torch.zeros((bsz, seq_len, h_q, head_dim), device=q_2d.device, dtype=q_2d.dtype)
+        else:
+            dqo_c = dq_out if dq_out.stride(-1) == 1 else dq_out.contiguous()
+        if dk_out is None:
+            dko_c = torch.zeros((bsz, seq_len, h_kv, head_dim), device=k_2d.device, dtype=k_2d.dtype)
+        else:
+            dko_c = dk_out if dk_out.stride(-1) == 1 else dk_out.contiguous()
         dqo_2d = dqo_c.reshape(bsz * seq_len, h_q, head_dim)
         dko_2d = dko_c.reshape(bsz * seq_len, h_kv, head_dim)
 
@@ -296,7 +305,7 @@ class _FusedQKNormRopeFn(torch.autograd.Function):
                 stride_sin_bt=stride_sin_bt,
                 num_warps=2 if block_half <= 64 else 4,
             )
-        return dq_in, dk_in, None, None, None, None
+        return dq_in if needs_q else None, dk_in if needs_k else None, None, None, None, None
 
 
 def _eager_qk_norm_rope(
@@ -332,6 +341,17 @@ def fused_qk_norm_rope(
     """Weightless QK-RMSNorm, ``qk_scale`` on Q, and optional full-width RoPE over ``[B, T, H, D]`` tensors in one
     Triton kernel on CUDA (eager on CPU, fp64, odd ``head_dim``, or mismatched ``cos`` width)."""
     head_dim = q.shape[-1]
+    rope_ok = cos is None or (
+        sin is not None
+        and cos.is_cuda
+        and sin.is_cuda
+        and cos.dim() == 3
+        and sin.dim() == 3
+        and cos.shape[0] in (1, q.shape[0])
+        and cos.shape[1] == q.shape[1]
+        and cos.shape[-1] == head_dim
+        and sin.shape == cos.shape
+    )
     can_fuse = (
         q.is_cuda
         and k.is_cuda
@@ -340,7 +360,9 @@ def fused_qk_norm_rope(
         and head_dim % 2 == 0
         and q.dim() == 4
         and k.dim() == 4
-        and (cos is None or (sin is not None and cos.shape[-1] == head_dim and sin.shape[-1] == head_dim))
+        and q.shape[:2] == k.shape[:2]
+        and q.shape[-1] == k.shape[-1]
+        and rope_ok
     )
     if can_fuse:
         return _FusedQKNormRopeFn.apply(q, k, cos, sin, float(eps), float(qk_scale))
