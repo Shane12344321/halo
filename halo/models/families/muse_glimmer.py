@@ -36,8 +36,9 @@ UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenter
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
 UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 
-_SAC_BUDGET_FRACTION = 0.85
-_SAC_MIN_RESERVE_BYTES = 10 * (1 << 30)
+_SAC_BUDGET_FRACTION = 0.88
+_SAC_MIN_RESERVE_BYTES = 6 * (1 << 30)
+ATTN_ONLY_CKPT_ATTR = "_halo_checkpoint_attn_only"
 
 _EXPECTED_TEXT_MODEL_PARAMETERS = (
     "self",
@@ -384,6 +385,16 @@ def _is_fusable_centered_norm(module: nn.Module) -> bool:
     )
 
 
+def _uses_non_reentrant_checkpoint(layer: nn.Module) -> bool:
+    """True only when ``layer._gradient_checkpointing_func`` explicitly configures ``use_reentrant=False``."""
+    fn = getattr(layer, "_gradient_checkpointing_func", None)
+    while fn is not None:
+        if isinstance(fn, functools.partial) and fn.keywords and fn.keywords.get("use_reentrant") is False:
+            return True
+        fn = getattr(fn, "__wrapped__", None) or (fn.func if isinstance(fn, functools.partial) else None)
+    return False
+
+
 @takes_legacy_cache_names
 def _decoder_layer_forward(
     self,
@@ -395,16 +406,39 @@ def _decoder_layer_forward(
     **kwargs,
 ) -> torch.Tensor:
     residual = hidden_states
-    hidden_states = self.input_layernorm(hidden_states)
 
-    hidden_states, _ = self.self_attn(
-        hidden_states=hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
-    )
+    if (
+        getattr(self, ATTN_ONLY_CKPT_ATTR, False)
+        and self.training
+        and cache is None
+        and _uses_non_reentrant_checkpoint(self)
+    ):
+
+        def _attn_block(h, pos_emb, attn_mask, pos_ids):
+            h = self.input_layernorm(h)
+            out, _ = self.self_attn(
+                hidden_states=h,
+                position_embeddings=pos_emb,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                cache=None,
+                **kwargs,
+            )
+            return out
+
+        hidden_states = self._gradient_checkpointing_func(
+            _attn_block, hidden_states, position_embeddings, attention_mask, position_ids
+        )
+    else:
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
 
     if _is_fusable_centered_norm(self.post_attention_layernorm) and _is_fusable_centered_norm(
         self.pre_feedforward_layernorm
@@ -433,6 +467,41 @@ def _decoder_layer_forward(
     return residual + self.post_feedforward_layernorm(hidden_states)
 
 
+def resolve_sac_layer_counts(
+    config,
+    *,
+    num_layers: int,
+    n_tokens: int,
+    elem_bytes: int,
+    total_bytes: int,
+    live_bytes: int,
+) -> tuple[int, int]:
+    """Return ``(k_full, k_attn_only)`` trailing layers within the live VRAM budget: ``k_full`` layers skip all
+    checkpointing and the next ``k_attn_only`` layers checkpoint only attention while keeping MLP uncheckpointed."""
+    if num_layers <= 0 or n_tokens <= 0 or elem_bytes <= 0 or total_bytes <= 0:
+        return 0, 0
+    head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
+    q_dim = config.num_attention_heads * head_dim
+    kv_dim = config.num_key_value_heads * head_dim
+    # Calibrated to measured Muse Glimmer 30B LoRA activation footprints (~195 KB/tok MLP, ~135 KB/tok Attn in bf16).
+    mlp_elems = int(4.5 * config.hidden_size + 3.5 * config.intermediate_size)
+    attn_elems = int(6.0 * config.hidden_size + 5.5 * q_dim + 2.5 * kv_dim)
+    bytes_per_mlp = n_tokens * mlp_elems * elem_bytes
+    bytes_per_attn = n_tokens * attn_elems * elem_bytes
+    bytes_per_full = bytes_per_mlp + bytes_per_attn
+    if bytes_per_mlp <= 0 or bytes_per_attn <= 0:
+        return 0, 0
+    ceiling = int(total_bytes * _SAC_BUDGET_FRACTION)
+    reserve = max(_SAC_MIN_RESERVE_BYTES, 2 * bytes_per_full)
+    avail = ceiling - live_bytes - reserve
+    if avail <= 0:
+        return 0, 0
+    k_mlp = min(num_layers, avail // bytes_per_mlp)
+    rem = avail - k_mlp * bytes_per_mlp
+    k_full = min(k_mlp, rem // bytes_per_attn)
+    return k_full, k_mlp - k_full
+
+
 def resolve_uncheckpointed_layer_count(
     config,
     *,
@@ -442,22 +511,16 @@ def resolve_uncheckpointed_layer_count(
     total_bytes: int,
     live_bytes: int,
 ) -> int:
-    """How many trailing decoder layers may skip activation checkpointing within the live device VRAM budget."""
-    if num_layers <= 0 or n_tokens <= 0 or elem_bytes <= 0 or total_bytes <= 0:
-        return 0
-    head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
-    q_dim = config.num_attention_heads * head_dim
-    kv_dim = config.num_key_value_heads * head_dim
-    elems_per_tok = int(13.5 * config.hidden_size + 4.5 * config.intermediate_size + 7.5 * q_dim + 3.0 * kv_dim)
-    bytes_per_layer = n_tokens * elems_per_tok * elem_bytes
-    if bytes_per_layer <= 0:
-        return 0
-    ceiling = int(total_bytes * _SAC_BUDGET_FRACTION)
-    reserve = max(_SAC_MIN_RESERVE_BYTES, 2 * bytes_per_layer)
-    avail = ceiling - live_bytes - reserve
-    if avail <= 0:
-        return 0
-    return min(num_layers, avail // bytes_per_layer)
+    """How many trailing decoder layers may skip full activation checkpointing within the live device VRAM budget."""
+    k_full, _ = resolve_sac_layer_counts(
+        config,
+        num_layers=num_layers,
+        n_tokens=n_tokens,
+        elem_bytes=elem_bytes,
+        total_bytes=total_bytes,
+        live_bytes=live_bytes,
+    )
+    return k_full
 
 
 @functools.wraps(UPSTREAM_TEXT_MODEL_FORWARD)
@@ -493,7 +556,7 @@ def _text_model_forward(self, *args, **kwargs):
         if isinstance(inputs_embeds, torch.Tensor)
         else self.embed_tokens.weight.element_size()
     )
-    k = resolve_uncheckpointed_layer_count(
+    k_full, k_attn_only = resolve_sac_layer_counts(
         self.config,
         num_layers=len(layers),
         n_tokens=ref_tensor.shape[0] * ref_tensor.shape[1],
@@ -501,17 +564,27 @@ def _text_model_forward(self, *args, **kwargs):
         total_bytes=torch.cuda.get_device_properties(ref_tensor.device).total_memory,
         live_bytes=torch.cuda.memory_allocated(ref_tensor.device),
     )
-    if k <= 0:
+    if not all(_uses_non_reentrant_checkpoint(layer) for layer in layers):
+        k_attn_only = 0
+    k_total = k_full + k_attn_only
+    if k_total <= 0:
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
-    uncheckpointed = layers[len(layers) - k :]
-    for layer in uncheckpointed:
+    full_layers = layers[len(layers) - k_full :] if k_full > 0 else []
+    attn_only_layers = layers[len(layers) - k_total : len(layers) - k_full] if k_attn_only > 0 else []
+    for layer in full_layers:
         layer.gradient_checkpointing = False
+    for layer in attn_only_layers:
+        layer.gradient_checkpointing = False
+        setattr(layer, ATTN_ONLY_CKPT_ATTR, True)
     try:
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
     finally:
-        for layer in uncheckpointed:
+        for layer in full_layers:
             layer.gradient_checkpointing = True
+        for layer in attn_only_layers:
+            layer.gradient_checkpointing = True
+            setattr(layer, ATTN_ONLY_CKPT_ATTR, False)
 
 
 def _warm_muse_glimmer_norms(model: nn.Module) -> None:
