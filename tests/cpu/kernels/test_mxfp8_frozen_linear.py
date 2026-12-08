@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
+import halo.kernels.mxfp8_frozen_linear as mxfp8_mod
 from halo.kernels.lora_linear import fused_lora_linear
 from halo.kernels.mxfp8_frozen_linear import (
     E4M3_MAX,
@@ -231,6 +232,48 @@ def test_apply_mxfp8_respects_min_dim_and_trainable_guard() -> None:
     parent.trainable = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
     parent.trainable.weight.requires_grad_(True)
     assert apply_mxfp8_frozen_linear(parent, "trainable", quantize_forward=True, min_dim=64) is False
+
+
+def test_eval_caches_lossless_weight_and_releases_on_train(tmp_path, monkeypatch) -> None:
+    torch.manual_seed(5)
+    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    lin.weight.requires_grad_(False)
+    ref_w = lin.weight.detach().clone()
+    shard = tmp_path / "model.safetensors"
+    save_file({"proj.weight": ref_w}, str(shard))
+    ref = SafetensorsWeightRef(path=str(shard), key="proj.weight")
+
+    m = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=ref)
+    opens = 0
+    real_safe_open = mxfp8_mod.safe_open
+
+    def counting_safe_open(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_safe_open(*args, **kwargs)
+
+    monkeypatch.setattr(mxfp8_mod, "safe_open", counting_safe_open)
+    m.eval()
+    x = torch.randn(2, 8, 128, dtype=torch.bfloat16)
+    with torch.no_grad():
+        for _ in range(5):
+            assert torch.equal(m(x), F.linear(x, ref_w))
+    assert opens == 1
+    m.train()
+    assert m._eval_weight is None
+
+
+def test_mismatched_safetensors_ref_is_rejected(tmp_path) -> None:
+    torch.manual_seed(6)
+    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    lin.weight.requires_grad_(False)
+    bad_w = lin.weight.detach().clone()
+    bad_w[0, 0] += 1.0
+    shard = tmp_path / "bad.safetensors"
+    save_file({"proj.weight": bad_w}, str(shard))
+    bad_ref = SafetensorsWeightRef(path=str(shard), key="proj.weight")
+    with pytest.raises(ValueError, match="does not match"):
+        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=bad_ref)
 
 
 def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:

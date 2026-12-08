@@ -303,6 +303,27 @@ class _Mxfp8FrozenLinearFn(torch.autograd.Function):
         return d_x.view(ctx.orig_shape), None, None, None, None, None, None
 
 
+def _verify_safetensors_weight_ref(ref: SafetensorsWeightRef, w: torch.Tensor) -> bool:
+    """Confirm ``ref`` exists on disk with matching shape, dtype, and boundary-row contents before dropping BF16."""
+    if not os.path.isfile(ref.path):
+        return False
+    try:
+        with safe_open(ref.path, framework="pt", device="cpu") as fh:
+            sl = fh.get_slice(ref.key)
+            if tuple(sl.get_shape()) != tuple(w.shape):
+                return False
+            first = sl[0, :]
+            if first.dtype != w.dtype or not torch.equal(first, w[0, :].detach().cpu()):
+                return False
+            if w.shape[0] > 1:
+                last = sl[-1, :]
+                if not torch.equal(last, w[-1, :].detach().cpu()):
+                    return False
+    except (OSError, KeyError, RuntimeError, ValueError):
+        return False
+    return True
+
+
 class Mxfp8FrozenLinear(nn.Module):
     """Frozen bias-free linear holding MXFP8 block-scaled weights for dgrad and optionally forward during training.
 
@@ -333,6 +354,7 @@ class Mxfp8FrozenLinear(nn.Module):
         self.bias = None
         self._weight_ref = weight_ref
         self._cpu_weight = cpu_weight
+        self._eval_weight: torch.Tensor | None = None
         self._materialized = False
         if weight_bf16 is not None:
             self.weight = weight_bf16
@@ -370,13 +392,18 @@ class Mxfp8FrozenLinear(nn.Module):
         cpu_weight: torch.Tensor | None = None
         resolved_ref: SafetensorsWeightRef | None = None
         if quantize_forward:
-            if weight_ref is not None and os.path.isfile(weight_ref.path):
+            if weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, w.data):
                 resolved_ref = weight_ref
+            elif weight_ref is not None:
+                raise ValueError(
+                    f"SafetensorsWeightRef {weight_ref.key!r} in {weight_ref.path!r} does not match the in-memory "
+                    f"weight (shape {tuple(w.shape)}, dtype {w.dtype}); refusing to drop BF16 weight."
+                )
             elif w.numel() * w.element_size() <= _MAX_CPU_BACKUP_BYTES:
                 cpu_weight = w.data.detach().to("cpu", copy=True)
             else:
                 raise ValueError(
-                    "Mxfp8FrozenLinear(quantize_forward=True) requires a safetensors weight_ref for tensors "
+                    "Mxfp8FrozenLinear(quantize_forward=True) requires a verified safetensors weight_ref for tensors "
                     f"larger than {_MAX_CPU_BACKUP_BYTES} bytes to keep checkpoints and merge lossless."
                 )
         with torch.no_grad():
@@ -404,19 +431,34 @@ class Mxfp8FrozenLinear(nn.Module):
     def load_lossless_weight(
         self, *, device: torch.device | str | None = None, dtype: torch.dtype | None = None
     ) -> torch.Tensor:
-        """Load the exact original (or merged) weight tensor without MXFP8 quantization loss."""
+        """Load the exact original (or merged) weight tensor without MXFP8 quantization loss.
+
+        When ``device="cpu"`` and backed by safetensors with matching dtype, returns a zero-copy mmap-backed tensor
+        so callers that filter keys without reading data (such as PEFT ``save_pretrained``) fault in zero weight pages.
+        """
         target_dtype = self.orig_dtype if dtype is None else dtype
         if "weight" in self._parameters and self._parameters["weight"] is not None:
             w = self._parameters["weight"].data
-            return w.to(device=device or w.device, dtype=target_dtype)
+            target_dev = w.device if device is None else torch.device(device)
+            if w.device == target_dev and w.dtype == target_dtype:
+                return w
+            return w.to(device=target_dev, dtype=target_dtype)
         if self._cpu_weight is not None:
-            target_dev = self.weight_t_q.device if device is None else device
+            target_dev = self.weight_t_q.device if device is None else torch.device(device)
+            if self._cpu_weight.device == target_dev and self._cpu_weight.dtype == target_dtype:
+                return self._cpu_weight
             return self._cpu_weight.to(device=target_dev, dtype=target_dtype)
         if self._weight_ref is not None:
-            target_dev = self.weight_t_q.device if device is None else device
+            target_dev = self.weight_t_q.device if device is None else torch.device(device)
             with safe_open(self._weight_ref.path, framework="pt", device=str(target_dev)) as fh:
-                return fh.get_tensor(self._weight_ref.key).to(dtype=target_dtype)
+                tensor = fh.get_tensor(self._weight_ref.key)
+            return tensor if tensor.dtype == target_dtype else tensor.to(dtype=target_dtype)
         raise RuntimeError("Mxfp8FrozenLinear has no lossless weight backing available.")
+
+    def train(self, mode: bool = True):
+        if mode and self._eval_weight is not None:
+            self._eval_weight = None
+        return super().train(mode)
 
     def to_linear(self) -> nn.Linear:
         """Reverse conversion back into a plain frozen ``nn.Linear`` holding the exact lossless weight."""
@@ -437,7 +479,13 @@ class Mxfp8FrozenLinear(nn.Module):
             self._buffers["weight_scale"] = None
             self._cpu_weight = None
             self._weight_ref = None
+            self._eval_weight = None
             self._materialized = True
+            logger.info(
+                "Materialized lossless BF16 weight on Mxfp8FrozenLinear (%d, %d); layer switched back to BF16.",
+                self.out_features,
+                self.in_features,
+            )
             return param
         return super().__getattr__(name)
 
@@ -447,6 +495,7 @@ class Mxfp8FrozenLinear(nn.Module):
         target_device = transformed.device
         target_dtype = transformed.dtype
         self.orig_dtype = target_dtype
+        self._eval_weight = None
         for key, param in self._parameters.items():
             if param is not None:
                 with torch.no_grad():
@@ -482,6 +531,7 @@ class Mxfp8FrozenLinear(nn.Module):
             error_msgs.append(f"size mismatch for {key}: expected {expected}, got {tuple(tensor.shape)}")
             return
         dev = self.weight_t_q.device
+        self._eval_weight = None
         with torch.no_grad():
             w_new = tensor.to(device=dev, dtype=self.orig_dtype)
             wt_q, wt_scale = quantize_mxfp8_blocked(w_new.t().contiguous())
@@ -510,7 +560,13 @@ class Mxfp8FrozenLinear(nn.Module):
             or x.dtype != self.orig_dtype
             or x.dtype == torch.float64
         ):
-            w = self.load_lossless_weight(device=x.device, dtype=x.dtype)
+            if not self.training and self.quantize_forward and not self._materialized:
+                # Cache the lossless BF16 weight once for the eval loop and release it in train(True).
+                if self._eval_weight is None or self._eval_weight.device != x.device:
+                    self._eval_weight = self.load_lossless_weight(device=x.device, dtype=self.orig_dtype)
+                w = self._eval_weight if self._eval_weight.dtype == x.dtype else self._eval_weight.to(dtype=x.dtype)
+            else:
+                w = self.load_lossless_weight(device=x.device, dtype=x.dtype)
             return F.linear(x, w, None)
         return _Mxfp8FrozenLinearFn.apply(
             x,
@@ -556,21 +612,23 @@ def apply_mxfp8_frozen_linear(
     if base is not None:
         if isinstance(base, Mxfp8FrozenLinear) or not _is_eligible_frozen_linear(base, min_dim=min_dim):
             return False
-        can_drop = weight_ref is not None or base.weight.numel() * base.weight.element_size() <= _MAX_CPU_BACKUP_BYTES
+        verified_ref = weight_ref if (weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, base.weight.data)) else None
+        can_drop = verified_ref is not None or base.weight.numel() * base.weight.element_size() <= _MAX_CPU_BACKUP_BYTES
         effective_q_fwd = quantize_forward and can_drop
         target.base_layer = Mxfp8FrozenLinear.from_linear(
-            base, quantize_forward=effective_q_fwd, weight_ref=weight_ref if effective_q_fwd else None
+            base, quantize_forward=effective_q_fwd, weight_ref=verified_ref if effective_q_fwd else None
         )
         return True
     if not _is_eligible_frozen_linear(target, min_dim=min_dim):
         return False
-    can_drop = weight_ref is not None or target.weight.numel() * target.weight.element_size() <= _MAX_CPU_BACKUP_BYTES
+    verified_ref = weight_ref if (weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, target.weight.data)) else None
+    can_drop = verified_ref is not None or target.weight.numel() * target.weight.element_size() <= _MAX_CPU_BACKUP_BYTES
     effective_q_fwd = quantize_forward and can_drop
     setattr(
         parent,
         attr,
         Mxfp8FrozenLinear.from_linear(
-            target, quantize_forward=effective_q_fwd, weight_ref=weight_ref if effective_q_fwd else None
+            target, quantize_forward=effective_q_fwd, weight_ref=verified_ref if effective_q_fwd else None
         ),
     )
     return True
