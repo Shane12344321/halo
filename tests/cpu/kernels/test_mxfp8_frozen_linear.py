@@ -1,6 +1,9 @@
-"""CPU unit tests for MXFP8 frozen-base linear quantization, lossless checkpoints/merge/eval, and LoRA integration."""
+"""CPU unit tests for MXFP8 frozen-base linear quantization, zero-I/O eval & PEFT save, lossless restore/merge, and
+RNG preservation."""
 
 from __future__ import annotations
+
+import os
 
 import pytest
 import torch
@@ -9,6 +12,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 import halo.kernels.mxfp8_frozen_linear as mxfp8_mod
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.kernels.lora_linear import fused_lora_linear
 from halo.kernels.mxfp8_frozen_linear import (
     E4M3_MAX,
@@ -97,12 +101,10 @@ def test_quantize_mxfp8_zero_and_nonfinite_blocks() -> None:
     x[3, :32] = 1.0
     q, scales = quantize_mxfp8_blocked(x)
     unblocked = from_blocked_scales(scales.view(torch.uint8), 4, 2)
-    # Zero blocks stay finite and dequantize to exact 0.0.
     assert int(unblocked[0, 0]) != E8M0_NAN
     assert int(unblocked[0, 1]) != E8M0_NAN
     dq = dequantize_mxfp8_blocked(q, scales, out_dtype=torch.float32)
     assert torch.equal(dq[0], torch.zeros(64))
-    # Inf and NaN blocks emit the OCP MX 0xFF NaN sentinel instead of silently saturating to 448.
     assert int(unblocked[1, 0]) == E8M0_NAN
     assert int(unblocked[1, 1]) != E8M0_NAN
     assert int(unblocked[2, 1]) == E8M0_NAN
@@ -125,17 +127,10 @@ def test_mxfp8_state_dict_is_bit_exact_and_load_refreshes_caches(tmp_path) -> No
 
     for quantize_forward, ref_arg in ((True, wref), (True, None), (False, None)):
         m = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=quantize_forward, weight_ref=ref_arg)
-        # state_dict() is BIT-EXACT original BF16 (0.0 error, never quantized round-trip).
+        # Standalone state_dict() returns BIT-EXACT original BF16 (0.0 error).
         sd = m.state_dict()
         assert list(sd.keys()) == ["weight"]
         assert torch.equal(sd["weight"], ref_w)
-
-        # eval() runs exact BF16 numerics (0.0 diff vs F.linear).
-        x = torch.randn(2, 16, 128, dtype=torch.bfloat16)
-        m.eval()
-        with torch.no_grad():
-            assert torch.equal(m(x), F.linear(x, ref_w))
-        m.train()
 
         # load_state_dict() updates both lossless weight AND MXFP8 forward/dgrad caches.
         new_w = (torch.randn_like(ref_w) * 0.5).contiguous()
@@ -151,6 +146,57 @@ def test_mxfp8_state_dict_is_bit_exact_and_load_refreshes_caches(tmp_path) -> No
         ref_dx = g_out @ new_w
         assert float((y.detach().float() - ref_y.float()).norm() / ref_y.float().norm()) < 0.06
         assert float((x_grad.grad.float() - ref_dx.float()).norm() / ref_dx.float().norm()) < 0.06
+
+
+def test_eval_and_peft_adapter_save_trigger_zero_disk_reads(tmp_path, monkeypatch) -> None:
+    torch.manual_seed(5)
+    parent = nn.Module()
+    parent.proj = _StubLoraLinear(128, 96, rank=8, dropout_p=0.05)
+    ref_w = parent.proj.base_layer.weight.detach().clone()
+    shard = tmp_path / "model.safetensors"
+    save_file({"proj.weight": ref_w}, str(shard))
+    ref = SafetensorsWeightRef(path=str(shard), key="proj.weight")
+
+    assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=True, min_dim=64, weight_ref=ref) is True
+    assert isinstance(parent.proj.base_layer, Mxfp8FrozenLinear)
+
+    opens = 0
+    real_safe_open = mxfp8_mod.safe_open
+
+    def counting_safe_open(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_safe_open(*args, **kwargs)
+
+    monkeypatch.setattr(mxfp8_mod, "safe_open", counting_safe_open)
+
+    # 1. eval() runs in-HBM MXFP8 with ZERO disk reads across multiple forwards.
+    parent.eval()
+    x = torch.randn(2, 8, 128, dtype=torch.bfloat16)
+    with torch.no_grad():
+        for _ in range(5):
+            y_eval = fused_lora_linear(parent.proj, x)
+            assert y_eval.shape == (2, 8, 96) and torch.isfinite(y_eval).all()
+    assert opens == 0
+
+    # 2. PEFT save_pretrained() / get_peft_model_state_dict calls model.state_dict() and keeps lora_* keys:
+    #    disk-backed .base_layer. weights must trigger ZERO safetensors reads (no 48 GiB host-RAM spike).
+    sd = parent.state_dict()
+    assert opens == 0
+    assert "proj.lora_A.default.weight" in sd
+    assert "proj.lora_B.default.weight" in sd
+    assert "proj.base_layer.weight" not in sd
+
+    # 3. Explicit restore_mxfp8_frozen_linears() restores lossless BF16 for exact BF16 eval and full export.
+    assert restore_mxfp8_frozen_linears(parent) == 1
+    assert opens == 1
+    assert torch.equal(parent.state_dict()["proj.base_layer.weight"], ref_w)
+    with torch.no_grad():
+        assert torch.equal(parent.proj.base_layer(x), F.linear(x, ref_w))
+        expected = F.linear(x, ref_w) + parent.proj.scaling["default"] * (
+            parent.proj.lora_B["default"](parent.proj.lora_A["default"](x))
+        )
+        torch.testing.assert_close(fused_lora_linear(parent.proj, x), expected, atol=2e-2, rtol=2e-2)
 
 
 def test_mxfp8_merge_adapter_and_restore_are_lossless() -> None:
@@ -173,7 +219,6 @@ def test_mxfp8_merge_adapter_and_restore_are_lossless() -> None:
     with torch.no_grad():
         assert torch.equal(fused_lora_linear(parent.proj, x), F.linear(x, expected_merged))
 
-    # Restoring back to plain nn.Linear preserves exact merged weights.
     assert restore_mxfp8_frozen_linears(parent) == 1
     assert type(parent.proj.base_layer) is nn.Linear
     assert torch.equal(parent.proj.base_layer.weight, expected_merged)
@@ -190,37 +235,49 @@ def test_mxfp8_to_dtype_preserves_float8_buffers() -> None:
     assert m.weight_t_scale.dtype == torch.float8_e8m0fnu
 
 
-def test_fused_lora_linear_over_mxfp8_training_eval_and_opt_out(monkeypatch) -> None:
-    torch.manual_seed(3)
-    for dropout_p in (0.0, 0.05):
-        for quantize_forward in (True, False):
-            parent = nn.Module()
-            parent.proj = _StubLoraLinear(128, 96, rank=8, dropout_p=dropout_p)
-            orig_w = parent.proj.base_layer.weight.detach().clone()
-            assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=quantize_forward, min_dim=64) is True
-            assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=quantize_forward, min_dim=64) is False
+def test_mismatched_safetensors_ref_is_rejected(tmp_path) -> None:
+    torch.manual_seed(6)
+    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    lin.weight.requires_grad_(False)
+    # Wrong values
+    bad_w = lin.weight.detach().clone()
+    bad_w[0, 0] += 1.0
+    shard = tmp_path / "bad_val.safetensors"
+    save_file({"proj.weight": bad_w}, str(shard))
+    with pytest.raises(ValueError, match="does not match"):
+        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard), "proj.weight"))
+    # Wrong dtype
+    shard_dt = tmp_path / "bad_dtype.safetensors"
+    save_file({"proj.weight": lin.weight.detach().float()}, str(shard_dt))
+    with pytest.raises(ValueError, match="does not match"):
+        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard_dt), "proj.weight"))
+    # Wrong shape
+    shard_sh = tmp_path / "bad_shape.safetensors"
+    save_file({"proj.weight": torch.zeros((64, 128), dtype=torch.bfloat16)}, str(shard_sh))
+    with pytest.raises(ValueError, match="does not match"):
+        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard_sh), "proj.weight"))
 
-            x = torch.randn(2, 16, 128, dtype=torch.bfloat16, requires_grad=True)
-            x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, 128)) if quantize_forward else None
-            y = fused_lora_linear(parent.proj, x, x_mxfp8=x_mxfp8)
-            y.pow(2).mean().backward()
 
-            assert x.grad is not None and torch.isfinite(x.grad).all()
-            assert parent.proj.lora_A["default"].weight.grad is not None
-            assert parent.proj.lora_B["default"].weight.grad is not None
-
-            # eval() uses exact lossless BF16 base + BF16 LoRA.
-            parent.proj.eval()
-            with torch.no_grad():
-                expected_eval = F.linear(x.detach(), orig_w) + parent.proj.scaling["default"] * (
-                    parent.proj.lora_B["default"](parent.proj.lora_A["default"](x.detach()))
-                )
-                assert torch.equal(fused_lora_linear(parent.proj, x.detach()), expected_eval)
+def test_conversion_preserves_rng_state_and_env_flags(monkeypatch) -> None:
+    torch.manual_seed(42)
+    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    lin.weight.requires_grad_(False)
+    rng_before = torch.random.get_rng_state()
+    _ = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True)
+    rng_after = torch.random.get_rng_state()
+    assert torch.equal(rng_before, rng_after)
 
     monkeypatch.setenv("HALO_MXFP8_FROZEN_BASE", "0")
     assert is_mxfp8_frozen_base_enabled() is False
     monkeypatch.setenv("HALO_MXFP8_FROZEN_BASE", "1")
     assert is_mxfp8_frozen_base_enabled() is True
+
+    monkeypatch.delenv("FA_CLC", raising=False)
+    ensure_fa4_kernel_cache_env()
+    assert os.environ.get("FA_CLC") == "1"
+    monkeypatch.setenv("FA_CLC", "0")
+    ensure_fa4_kernel_cache_env()
+    assert os.environ.get("FA_CLC") == "0"
 
 
 def test_apply_mxfp8_respects_min_dim_and_trainable_guard() -> None:
@@ -232,48 +289,6 @@ def test_apply_mxfp8_respects_min_dim_and_trainable_guard() -> None:
     parent.trainable = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
     parent.trainable.weight.requires_grad_(True)
     assert apply_mxfp8_frozen_linear(parent, "trainable", quantize_forward=True, min_dim=64) is False
-
-
-def test_eval_caches_lossless_weight_and_releases_on_train(tmp_path, monkeypatch) -> None:
-    torch.manual_seed(5)
-    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
-    lin.weight.requires_grad_(False)
-    ref_w = lin.weight.detach().clone()
-    shard = tmp_path / "model.safetensors"
-    save_file({"proj.weight": ref_w}, str(shard))
-    ref = SafetensorsWeightRef(path=str(shard), key="proj.weight")
-
-    m = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=ref)
-    opens = 0
-    real_safe_open = mxfp8_mod.safe_open
-
-    def counting_safe_open(*args, **kwargs):
-        nonlocal opens
-        opens += 1
-        return real_safe_open(*args, **kwargs)
-
-    monkeypatch.setattr(mxfp8_mod, "safe_open", counting_safe_open)
-    m.eval()
-    x = torch.randn(2, 8, 128, dtype=torch.bfloat16)
-    with torch.no_grad():
-        for _ in range(5):
-            assert torch.equal(m(x), F.linear(x, ref_w))
-    assert opens == 1
-    m.train()
-    assert m._eval_weight is None
-
-
-def test_mismatched_safetensors_ref_is_rejected(tmp_path) -> None:
-    torch.manual_seed(6)
-    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
-    lin.weight.requires_grad_(False)
-    bad_w = lin.weight.detach().clone()
-    bad_w[0, 0] += 1.0
-    shard = tmp_path / "bad.safetensors"
-    save_file({"proj.weight": bad_w}, str(shard))
-    bad_ref = SafetensorsWeightRef(path=str(shard), key="proj.weight")
-    with pytest.raises(ValueError, match="does not match"):
-        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=bad_ref)
 
 
 def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:

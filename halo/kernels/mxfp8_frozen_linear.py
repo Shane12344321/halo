@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 from safetensors import safe_open
 
-from halo.env import env_flag
+from halo.env import mxfp8_frozen_base_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ def _device_capability(device_index: int) -> tuple[int, int]:
 
 def is_mxfp8_frozen_base_enabled() -> bool:
     """True unless opted out via ``HALO_MXFP8_FROZEN_BASE=0``."""
-    return env_flag("HALO_MXFP8_FROZEN_BASE", True)
+    return mxfp8_frozen_base_enabled()
 
 
 def supports_mxfp8_device(device: torch.device) -> bool:
@@ -354,7 +354,6 @@ class Mxfp8FrozenLinear(nn.Module):
         self.bias = None
         self._weight_ref = weight_ref
         self._cpu_weight = cpu_weight
-        self._eval_weight: torch.Tensor | None = None
         self._materialized = False
         if weight_bf16 is not None:
             self.weight = weight_bf16
@@ -406,7 +405,8 @@ class Mxfp8FrozenLinear(nn.Module):
                     "Mxfp8FrozenLinear(quantize_forward=True) requires a verified safetensors weight_ref for tensors "
                     f"larger than {_MAX_CPU_BACKUP_BYTES} bytes to keep checkpoints and merge lossless."
                 )
-        with torch.no_grad():
+        devices = [w.device] if w.is_cuda else []
+        with torch.random.fork_rng(devices=devices), torch.no_grad():
             wt_q, wt_scale = quantize_mxfp8_blocked(w.data.t().contiguous())
             if quantize_forward:
                 w_q, w_scale = quantize_mxfp8_blocked(w.data)
@@ -455,11 +455,6 @@ class Mxfp8FrozenLinear(nn.Module):
             return tensor if tensor.dtype == target_dtype else tensor.to(dtype=target_dtype)
         raise RuntimeError("Mxfp8FrozenLinear has no lossless weight backing available.")
 
-    def train(self, mode: bool = True):
-        if mode and self._eval_weight is not None:
-            self._eval_weight = None
-        return super().train(mode)
-
     def to_linear(self) -> nn.Linear:
         """Reverse conversion back into a plain frozen ``nn.Linear`` holding the exact lossless weight."""
         w = self.load_lossless_weight(device=self.weight_t_q.device, dtype=self.orig_dtype)
@@ -479,7 +474,6 @@ class Mxfp8FrozenLinear(nn.Module):
             self._buffers["weight_scale"] = None
             self._cpu_weight = None
             self._weight_ref = None
-            self._eval_weight = None
             self._materialized = True
             logger.info(
                 "Materialized lossless BF16 weight on Mxfp8FrozenLinear (%d, %d); layer switched back to BF16.",
@@ -495,7 +489,6 @@ class Mxfp8FrozenLinear(nn.Module):
         target_device = transformed.device
         target_dtype = transformed.dtype
         self.orig_dtype = target_dtype
-        self._eval_weight = None
         for key, param in self._parameters.items():
             if param is not None:
                 with torch.no_grad():
@@ -514,8 +507,13 @@ class Mxfp8FrozenLinear(nn.Module):
         if "weight" in self._parameters and self._parameters["weight"] is not None:
             w = self._parameters["weight"]
             destination[prefix + "weight"] = w if keep_vars else w.detach()
-        else:
-            destination[prefix + "weight"] = self.load_lossless_weight(device="cpu", dtype=self.orig_dtype)
+            return
+        if ".base_layer." in prefix and self._weight_ref is not None:
+            # PEFT save_pretrained calls model.state_dict() and discards .base_layer.* keys; skipping disk-backed
+            # frozen base weights avoids opening safetensors shards or spiking host RAM. Call
+            # restore_mxfp8_frozen_linears(model) before a full-model state_dict export.
+            return
+        destination[prefix + "weight"] = self.load_lossless_weight(device="cpu", dtype=self.orig_dtype)
 
     def _load_from_state_dict(
         self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
@@ -531,7 +529,6 @@ class Mxfp8FrozenLinear(nn.Module):
             error_msgs.append(f"size mismatch for {key}: expected {expected}, got {tuple(tensor.shape)}")
             return
         dev = self.weight_t_q.device
-        self._eval_weight = None
         with torch.no_grad():
             w_new = tensor.to(device=dev, dtype=self.orig_dtype)
             wt_q, wt_scale = quantize_mxfp8_blocked(w_new.t().contiguous())
@@ -554,19 +551,8 @@ class Mxfp8FrozenLinear(nn.Module):
                     self._materialized = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (
-            not self.training
-            or self._materialized
-            or x.dtype != self.orig_dtype
-            or x.dtype == torch.float64
-        ):
-            if not self.training and self.quantize_forward and not self._materialized:
-                # Cache the lossless BF16 weight once for the eval loop and release it in train(True).
-                if self._eval_weight is None or self._eval_weight.device != x.device:
-                    self._eval_weight = self.load_lossless_weight(device=x.device, dtype=self.orig_dtype)
-                w = self._eval_weight if self._eval_weight.dtype == x.dtype else self._eval_weight.to(dtype=x.dtype)
-            else:
-                w = self.load_lossless_weight(device=x.device, dtype=x.dtype)
+        if self._materialized or x.dtype != self.orig_dtype or x.dtype == torch.float64:
+            w = self.load_lossless_weight(device=x.device, dtype=x.dtype)
             return F.linear(x, w, None)
         return _Mxfp8FrozenLinearFn.apply(
             x,
@@ -654,8 +640,9 @@ def warm_mxfp8_frozen_linear(device: torch.device, dtype: torch.dtype = torch.bf
     """Compile the MXFP8 quantization Triton kernel and cuBLAS scaled-mm path at load time."""
     if not is_mxfp8_frozen_base_enabled() or not supports_mxfp8_device(device) or dtype != torch.bfloat16:
         return
-    a = torch.zeros((128, 128), device=device, dtype=dtype)
-    b = torch.zeros((128, 128), device=device, dtype=dtype)
-    aq, as_ = quantize_mxfp8_blocked(a)
-    bq, bs_ = quantize_mxfp8_blocked(b)
-    mxfp8_scaled_mm(aq, as_, bq.t(), bs_, out_dtype=dtype)
+    with torch.random.fork_rng(devices=[device]), torch.no_grad():
+        a = torch.zeros((128, 128), device=device, dtype=dtype)
+        b = torch.zeros((128, 128), device=device, dtype=dtype)
+        aq, as_ = quantize_mxfp8_blocked(a)
+        bq, bs_ = quantize_mxfp8_blocked(b)
+        mxfp8_scaled_mm(aq, as_, bq.t(), bs_, out_dtype=dtype)

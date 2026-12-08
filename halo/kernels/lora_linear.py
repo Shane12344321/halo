@@ -323,7 +323,6 @@ def _is_plain_linear(module: object) -> bool:
 def _is_mxfp8_base(module: object) -> bool:
     return (
         isinstance(module, Mxfp8FrozenLinear)
-        and module.training
         and not module.is_materialized
         and not module._forward_pre_hooks
         and not module._forward_hooks

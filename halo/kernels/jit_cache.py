@@ -78,5 +78,6 @@ def ensure_fa4_kernel_cache_env() -> None:
     silence_cute_dsl_deprecations()
     os.environ.setdefault("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED", "1")
     os.environ.setdefault("CUTE_DSL_ENABLE_TVM_FFI", "1")
+    os.environ.setdefault("FA_CLC", "1")
     pin_liger_impls()
     anchor_jit_cache_dir("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", "flash_attn_cute_dsl_cache")

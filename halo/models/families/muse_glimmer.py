@@ -486,7 +486,7 @@ def _conditional_generation_forward(
 
 def _has_quantized_mxfp8_forward(module: nn.Module) -> bool:
     base = getattr(module, "base_layer", module)
-    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward and base.training and not base.is_materialized
+    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward and not base.is_materialized
 
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -538,9 +538,17 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
+    x_mxfp8 = None
+    if (
+        hidden_states.dtype == torch.bfloat16
+        and _has_quantized_mxfp8_forward(self.q_proj)
+        and _has_quantized_mxfp8_forward(self.gate_proj)
+    ):
+        x_mxfp8 = quantize_mxfp8_blocked(hidden_states.reshape(-1, hidden_states.shape[-1]))
+
     value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
     if _is_fusable_weightless_qk_norm(self.qk_norm):
-        q_raw = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+        q_raw = fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape)
         k_raw = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         q_out, k_out = fused_qk_norm_rope(q_raw, k_raw, cos, sin, self.qk_norm.eps, self.qk_scale_factor)
@@ -548,7 +556,7 @@ def _attention_forward(
         query_states = q_out.transpose(1, 2)
         key_states = k_out.transpose(1, 2)
     else:
-        query_states = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states = fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape).transpose(1, 2)
         key_states = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape).transpose(1, 2)
         query_states = self.qk_norm(query_states) * self.qk_scale_factor
         key_states = self.qk_norm(key_states)
@@ -573,7 +581,7 @@ def _attention_forward(
     )
 
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = fused_sigmoid_mul(attn_output, fused_lora_linear(self.gate_proj, hidden_states))
+    attn_output = fused_sigmoid_mul(attn_output, fused_lora_linear(self.gate_proj, hidden_states, x_mxfp8=x_mxfp8))
     attn_output = fused_lora_linear(self.o_proj, attn_output)
     return attn_output, attn_weights
 
@@ -603,8 +611,8 @@ def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
 
 
 def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
-    """Convert frozen BF16 MLP (fwd+dgrad, backed by lossless safetensors) and large attention (dgrad-only) base
-    weights to MXFP8 on single-GPU Blackwell, logging on rank 0 when enabled or skipped."""
+    """Convert frozen BF16 MLP and large attention (``q_proj``, ``gate_proj``, ``o_proj``; excluding ``k_proj`` and
+    ``v_proj``) base weights to MXFP8 on single-GPU Blackwell, preserving RNG state via ``fork_rng``."""
     if not is_mxfp8_frozen_base_enabled():
         if is_global_main_process():
             logger.info("MXFP8 frozen-base GEMMs disabled via HALO_MXFP8_FROZEN_BASE=0.")
@@ -625,36 +633,45 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
             weights_dir = cfg_path
     weight_map = build_safetensors_weight_map(weights_dir)
 
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
     converted_fwd = 0
     converted_dgrad = 0
     skipped_device = False
-    for mod_name, module in model.named_modules():
-        if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
-            w = _local_linear_weight(module.gate_proj)
-            if w is None:
-                continue
-            if not supports_mxfp8_device(w.device):
-                skipped_device = True
-                continue
-            for attr in ("gate_proj", "up_proj", "down_proj"):
-                full_name = f"{mod_name}.{attr}" if mod_name else attr
-                ref = find_safetensors_weight_ref(weight_map, full_name)
-                if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True, weight_ref=ref):
-                    base = getattr(getattr(module, attr), "base_layer", getattr(module, attr))
-                    if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
-                        converted_fwd += 1
-                    else:
-                        converted_dgrad += 1
-        elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
-            wq = _local_linear_weight(module.q_proj)
-            if wq is None:
-                continue
-            if not supports_mxfp8_device(wq.device):
-                skipped_device = True
-                continue
-            for attr in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
-                if apply_mxfp8_frozen_linear(module, attr, quantize_forward=False):
-                    converted_dgrad += 1
+    with torch.random.fork_rng(devices=devices):
+        for mod_name, module in model.named_modules():
+            if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
+                w = _local_linear_weight(module.gate_proj)
+                if w is None:
+                    continue
+                if not supports_mxfp8_device(w.device):
+                    skipped_device = True
+                    continue
+                for attr in ("gate_proj", "up_proj", "down_proj"):
+                    full_name = f"{mod_name}.{attr}" if mod_name else attr
+                    ref = find_safetensors_weight_ref(weight_map, full_name)
+                    if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True, weight_ref=ref):
+                        base = getattr(getattr(module, attr), "base_layer", getattr(module, attr))
+                        if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
+                            converted_fwd += 1
+                        else:
+                            converted_dgrad += 1
+            elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
+                wq = _local_linear_weight(module.q_proj)
+                if wq is None:
+                    continue
+                if not supports_mxfp8_device(wq.device):
+                    skipped_device = True
+                    continue
+                # Keep k_proj and v_proj in BF16 (256 outputs, <1% of linear FLOPs, cleaner attention numerics).
+                for attr in ("q_proj", "gate_proj", "o_proj"):
+                    full_name = f"{mod_name}.{attr}" if mod_name else attr
+                    ref = find_safetensors_weight_ref(weight_map, full_name)
+                    if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True, weight_ref=ref):
+                        base = getattr(getattr(module, attr), "base_layer", getattr(module, attr))
+                        if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
+                            converted_fwd += 1
+                        else:
+                            converted_dgrad += 1
 
     total = converted_fwd + converted_dgrad
     if total > 0:
