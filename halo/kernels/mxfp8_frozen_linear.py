@@ -96,23 +96,24 @@ def _quantize_mxfp8_blocked_kernel(
                 mask=r_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
-            amax = tl.max(tl.abs(vals), axis=1)
+            amax = tl.max(tl.abs(vals), axis=1).to(tl.float32)
             # Round-up e8m0 scale via exact IEEE-754 bit math so no element saturates E4M3_MAX.
-            ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38)
+            ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38).to(tl.float32)
             bits = ratio.to(tl.int32, bitcast=True)
-            biased_exp = tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 254)
+            biased_exp = tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 254).to(tl.int32)
+            inv_bits = ((254 - biased_exp) << 23).to(tl.int32)
             inv_scale = tl.where(
                 biased_exp < 254,
-                ((254 - biased_exp) << 23).to(tl.float32, bitcast=True),
-                5.877471754111438e-39,
+                inv_bits.to(tl.float32, bitcast=True),
+                tl.full([32], 5.877471754111438e-39, dtype=tl.float32),
             )
-            q = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+            q = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(tl.float32).to(tl.float8e4nv)
             tl.store(
                 q_ptr + row_offs[:, None].to(tl.int64) * k + col_offs[None, :],
                 q,
                 mask=r_mask[:, None],
             )
-            e8m0_u8 = tl.where(r_mask, biased_exp.to(tl.uint8), 0)
+            e8m0_u8 = tl.where(r_mask, biased_exp.to(tl.uint8), tl.zeros([32], dtype=tl.uint8))
             tl.store(scales_ptr + scale_offs, e8m0_u8)
         else:
             zeros = tl.zeros([32], dtype=tl.uint8)
