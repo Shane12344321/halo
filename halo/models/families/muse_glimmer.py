@@ -5,6 +5,7 @@ attention output sigmoid gating, each warmed at model load so no kernel compiles
 from __future__ import annotations
 
 import functools
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -25,6 +26,9 @@ from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_
 from halo.kernels.mxfp8_frozen_linear import (
     Mxfp8FrozenLinear,
     apply_mxfp8_frozen_linear,
+    build_safetensors_weight_map,
+    find_safetensors_weight_ref,
+    is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
     supports_mxfp8_device,
     warm_mxfp8_frozen_linear,
@@ -41,6 +45,9 @@ from halo.models.row_chunked_loss import (
     supports_row_chunking,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # The forwards transformers ships, before apply_muse_glimmer_patches replaces them.
 UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
@@ -479,7 +486,7 @@ def _conditional_generation_forward(
 
 def _has_quantized_mxfp8_forward(module: nn.Module) -> bool:
     base = getattr(module, "base_layer", module)
-    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward
+    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward and base.training and not base.is_materialized
 
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -596,31 +603,72 @@ def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
 
 
 def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
-    """Convert frozen BF16 MLP (fwd+dgrad) and large attention (dgrad-only) base weights to MXFP8 on single-GPU
-    Blackwell, dropping duplicate BF16 MLP weights from HBM. Returns the number of converted linears."""
+    """Convert frozen BF16 MLP (fwd+dgrad, backed by lossless safetensors) and large attention (dgrad-only) base
+    weights to MXFP8 on single-GPU Blackwell, logging on rank 0 when enabled or skipped."""
+    if not is_mxfp8_frozen_base_enabled():
+        if is_global_main_process():
+            logger.info("MXFP8 frozen-base GEMMs disabled via HALO_MXFP8_FROZEN_BASE=0.")
+        return 0
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        if is_global_main_process():
+            logger.info("Skipping MXFP8 frozen-base GEMMs: distributed world_size > 1.")
         return 0
     if any(hasattr(m, "_get_fsdp_state") for m in model.modules()):
+        if is_global_main_process():
+            logger.info("Skipping MXFP8 frozen-base GEMMs: FSDP-wrapped model.")
         return 0
-    converted = 0
-    for module in model.modules():
+
+    weights_dir = getattr(model, "_halo_weights_dir", None)
+    if weights_dir is None:
+        cfg_path = getattr(getattr(model, "config", None), "_name_or_path", None)
+        if isinstance(cfg_path, str):
+            weights_dir = cfg_path
+    weight_map = build_safetensors_weight_map(weights_dir)
+
+    converted_fwd = 0
+    converted_dgrad = 0
+    skipped_device = False
+    for mod_name, module in model.named_modules():
         if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
             w = _local_linear_weight(module.gate_proj)
-            if w is None or not supports_mxfp8_device(w.device):
+            if w is None:
+                continue
+            if not supports_mxfp8_device(w.device):
+                skipped_device = True
                 continue
             for attr in ("gate_proj", "up_proj", "down_proj"):
-                if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True):
-                    converted += 1
+                full_name = f"{mod_name}.{attr}" if mod_name else attr
+                ref = find_safetensors_weight_ref(weight_map, full_name)
+                if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True, weight_ref=ref):
+                    base = getattr(getattr(module, attr), "base_layer", getattr(module, attr))
+                    if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
+                        converted_fwd += 1
+                    else:
+                        converted_dgrad += 1
         elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
             wq = _local_linear_weight(module.q_proj)
-            if wq is None or not supports_mxfp8_device(wq.device):
+            if wq is None:
+                continue
+            if not supports_mxfp8_device(wq.device):
+                skipped_device = True
                 continue
             for attr in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
                 if apply_mxfp8_frozen_linear(module, attr, quantize_forward=False):
-                    converted += 1
-    if converted > 0 and torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return converted
+                    converted_dgrad += 1
+
+    total = converted_fwd + converted_dgrad
+    if total > 0:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if is_global_main_process():
+            logger.info(
+                "Prepared MXFP8 frozen-base linears: %d fwd+dgrad (lossless-backed), %d dgrad-only.",
+                converted_fwd,
+                converted_dgrad,
+            )
+    elif skipped_device and is_global_main_process():
+        logger.info("Skipping MXFP8 frozen-base GEMMs: device is not Blackwell CUDA (SM >= 10.0).")
+    return total
 
 
 def _warm_muse_glimmer_kernels(model: nn.Module) -> None:

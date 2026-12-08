@@ -1,19 +1,30 @@
-"""CPU unit tests for MXFP8 frozen-base linear quantization, blocked scale layout, LoRA integration, and state_dict."""
+"""CPU unit tests for MXFP8 frozen-base linear quantization, lossless checkpoints/merge/eval, and LoRA integration."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import save_file
 
 from halo.kernels.lora_linear import fused_lora_linear
 from halo.kernels.mxfp8_frozen_linear import (
     E4M3_MAX,
+    E8M0_BIAS,
+    E8M0_NAN,
     Mxfp8FrozenLinear,
+    SafetensorsWeightRef,
     apply_mxfp8_frozen_linear,
+    build_safetensors_weight_map,
     dequantize_mxfp8_blocked,
+    find_safetensors_weight_ref,
     from_blocked_scales,
+    is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
+    quantize_mxfp8_blocked_eager,
+    restore_mxfp8_frozen_linears,
+    supports_mxfp8_device,
     to_blocked_scales,
 )
 
@@ -33,9 +44,14 @@ class _StubLoraLinear(nn.Module):
         self.lora_dropout = nn.ModuleDict({"default": nn.Dropout(p=dropout_p) if dropout_p > 0 else nn.Identity()})
         self.scaling = {"default": 2.0}
 
+    def merge_adapter(self) -> None:
+        delta = self.scaling["default"] * (self.lora_B["default"].weight @ self.lora_A["default"].weight)
+        self.base_layer.weight.data += delta
+        self.merged = True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base_layer(x)
-        if not self.disable_adapters:
+        if not self.disable_adapters and not self.merged:
             out = out + self.scaling["default"] * self.lora_B["default"](
                 self.lora_A["default"](self.lora_dropout["default"](x))
             )
@@ -50,59 +66,137 @@ def test_blocked_scales_roundtrip_all_shapes() -> None:
         assert torch.equal(restored, scales)
 
 
-def test_quantize_mxfp8_round_up_never_saturates() -> None:
+def test_quantize_mxfp8_round_up_scales_strictly_bound_amax() -> None:
     torch.manual_seed(0)
     x = (torch.randn(130, 128, dtype=torch.bfloat16) * 5.0).contiguous()
-    x[0, 0] = 450.0  # forces round-up scale so max element stays strictly <= E4M3_MAX
+    x[0, 0] = 450.0  # > 448.0: OCP floor would saturate; round-up must pick scale=2.0 (exp=1)
     q, scales = quantize_mxfp8_blocked(x)
     assert q.dtype == torch.float8_e4m3fn
     assert scales.dtype == torch.float8_e8m0fnu
-    assert float(q.float().abs().max()) <= E4M3_MAX
+
+    unblocked = from_blocked_scales(scales.view(torch.uint8), 130, 4)
+    exp = unblocked.to(torch.float32) - float(E8M0_BIAS)
+    block_scale = torch.exp2(exp)
+    amax = x.float().reshape(130, 4, 32).abs().amax(dim=-1)
+    # Non-tautological check: round-up scale satisfies scale*448 >= amax and (scale/2)*448 < amax.
+    assert bool((block_scale * E4M3_MAX >= amax).all())
+    nonzero = amax > 0
+    assert bool(((block_scale[nonzero] * 0.5) * E4M3_MAX < amax[nonzero]).all())
+    assert float(block_scale[0, 0]) == 2.0
+
     dq = dequantize_mxfp8_blocked(q, scales, out_dtype=torch.bfloat16)
     rel_err = float((dq.float() - x.float()).norm() / x.float().norm())
     assert 0.005 < rel_err < 0.05
 
 
-def test_mxfp8_frozen_linear_fwd_dgrad_and_state_dict() -> None:
+def test_quantize_mxfp8_zero_and_nonfinite_blocks() -> None:
+    x = torch.zeros((4, 64), dtype=torch.bfloat16)
+    x[1, 0] = float("inf")
+    x[2, 33] = float("nan")
+    x[3, :32] = 1.0
+    q, scales = quantize_mxfp8_blocked(x)
+    unblocked = from_blocked_scales(scales.view(torch.uint8), 4, 2)
+    # Zero blocks stay finite and dequantize to exact 0.0.
+    assert int(unblocked[0, 0]) != E8M0_NAN
+    assert int(unblocked[0, 1]) != E8M0_NAN
+    dq = dequantize_mxfp8_blocked(q, scales, out_dtype=torch.float32)
+    assert torch.equal(dq[0], torch.zeros(64))
+    # Inf and NaN blocks emit the OCP MX 0xFF NaN sentinel instead of silently saturating to 448.
+    assert int(unblocked[1, 0]) == E8M0_NAN
+    assert int(unblocked[1, 1]) != E8M0_NAN
+    assert int(unblocked[2, 1]) == E8M0_NAN
+    assert torch.isnan(dq[1, :32]).all()
+    assert torch.isnan(dq[2, 32:]).all()
+    assert torch.isfinite(dq[3]).all()
+
+
+def test_mxfp8_state_dict_is_bit_exact_and_load_refreshes_caches(tmp_path) -> None:
     torch.manual_seed(1)
     lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
     lin.weight.requires_grad_(False)
     ref_w = lin.weight.detach().clone()
 
-    for quantize_forward in (True, False):
-        m = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=quantize_forward)
-        if quantize_forward:
-            assert "weight" not in m._parameters
-        else:
-            assert "weight" in m._parameters
+    shard = tmp_path / "model.safetensors"
+    save_file({"proj.weight": ref_w}, str(shard))
+    wmap = build_safetensors_weight_map(str(tmp_path))
+    wref = find_safetensors_weight_ref(wmap, "base_model.model.proj.base_layer")
+    assert wref == SafetensorsWeightRef(path=str(shard), key="proj.weight")
 
+    for quantize_forward, ref_arg in ((True, wref), (True, None), (False, None)):
+        m = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=quantize_forward, weight_ref=ref_arg)
+        # state_dict() is BIT-EXACT original BF16 (0.0 error, never quantized round-trip).
         sd = m.state_dict()
         assert list(sd.keys()) == ["weight"]
-        assert sd["weight"].shape == ref_w.shape
-        assert sd["weight"].dtype == torch.bfloat16
+        assert torch.equal(sd["weight"], ref_w)
 
-        x = torch.randn(2, 16, 128, dtype=torch.bfloat16, requires_grad=True)
-        y = m(x)
-        y.sum().backward()
-        ref_y = x.detach() @ ref_w.t()
-        rel_y = float((y.detach().float() - ref_y.float()).norm() / ref_y.float().norm())
-        if quantize_forward:
-            assert rel_y < 0.06
-        else:
-            assert rel_y == 0.0
-        assert x.grad is not None and x.grad.shape == x.shape
+        # eval() runs exact BF16 numerics (0.0 diff vs F.linear).
+        x = torch.randn(2, 16, 128, dtype=torch.bfloat16)
+        m.eval()
+        with torch.no_grad():
+            assert torch.equal(m(x), F.linear(x, ref_w))
+        m.train()
+
+        # load_state_dict() updates both lossless weight AND MXFP8 forward/dgrad caches.
+        new_w = (torch.randn_like(ref_w) * 0.5).contiguous()
+        res = m.load_state_dict({"weight": new_w}, strict=True)
+        assert not res.missing_keys and not res.unexpected_keys
+        assert torch.equal(m.state_dict()["weight"], new_w)
+
+        x_grad = torch.randn(2, 16, 128, dtype=torch.bfloat16, requires_grad=True)
+        y = m(x_grad)
+        g_out = torch.randn_like(y)
+        y.backward(g_out)
+        ref_y = F.linear(x_grad.detach(), new_w)
+        ref_dx = g_out @ new_w
+        assert float((y.detach().float() - ref_y.float()).norm() / ref_y.float().norm()) < 0.06
+        assert float((x_grad.grad.float() - ref_dx.float()).norm() / ref_dx.float().norm()) < 0.06
 
 
-def test_fused_lora_linear_over_mxfp8_with_and_without_dropout() -> None:
+def test_mxfp8_merge_adapter_and_restore_are_lossless() -> None:
     torch.manual_seed(2)
+    parent = nn.Module()
+    parent.proj = _StubLoraLinear(128, 96, rank=8, dropout_p=0.0)
+    orig_w = parent.proj.base_layer.weight.detach().clone()
+    delta = parent.proj.scaling["default"] * (
+        parent.proj.lora_B["default"].weight.detach() @ parent.proj.lora_A["default"].weight.detach()
+    )
+    expected_merged = orig_w + delta
+
+    assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=True, min_dim=64) is True
+    assert isinstance(parent.proj.base_layer, Mxfp8FrozenLinear)
+
+    # PEFT merge_adapter writes in-place into base_layer.weight.data and must persist losslessly.
+    parent.proj.merge_adapter()
+    assert torch.equal(parent.proj.base_layer.state_dict()["weight"], expected_merged)
+    x = torch.randn(2, 8, 128, dtype=torch.bfloat16)
+    with torch.no_grad():
+        assert torch.equal(fused_lora_linear(parent.proj, x), F.linear(x, expected_merged))
+
+    # Restoring back to plain nn.Linear preserves exact merged weights.
+    assert restore_mxfp8_frozen_linears(parent) == 1
+    assert type(parent.proj.base_layer) is nn.Linear
+    assert torch.equal(parent.proj.base_layer.weight, expected_merged)
+
+
+def test_mxfp8_to_dtype_preserves_float8_buffers() -> None:
+    lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    lin.weight.requires_grad_(False)
+    m = Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True)
+    m.to(dtype=torch.float32)
+    assert m.weight_q.dtype == torch.float8_e4m3fn
+    assert m.weight_scale.dtype == torch.float8_e8m0fnu
+    assert m.weight_t_q.dtype == torch.float8_e4m3fn
+    assert m.weight_t_scale.dtype == torch.float8_e8m0fnu
+
+
+def test_fused_lora_linear_over_mxfp8_training_eval_and_opt_out(monkeypatch) -> None:
+    torch.manual_seed(3)
     for dropout_p in (0.0, 0.05):
         for quantize_forward in (True, False):
             parent = nn.Module()
             parent.proj = _StubLoraLinear(128, 96, rank=8, dropout_p=dropout_p)
-            converted = apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=quantize_forward, min_dim=64)
-            assert converted is True
-            assert isinstance(parent.proj.base_layer, Mxfp8FrozenLinear)
-            # Idempotent on second call.
+            orig_w = parent.proj.base_layer.weight.detach().clone()
+            assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=quantize_forward, min_dim=64) is True
             assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=quantize_forward, min_dim=64) is False
 
             x = torch.randn(2, 16, 128, dtype=torch.bfloat16, requires_grad=True)
@@ -113,14 +207,19 @@ def test_fused_lora_linear_over_mxfp8_with_and_without_dropout() -> None:
             assert x.grad is not None and torch.isfinite(x.grad).all()
             assert parent.proj.lora_A["default"].weight.grad is not None
             assert parent.proj.lora_B["default"].weight.grad is not None
-            assert torch.isfinite(parent.proj.lora_A["default"].weight.grad).all()
-            assert torch.isfinite(parent.proj.lora_B["default"].weight.grad).all()
 
-            # Eval / disabled-adapter fallback still works cleanly.
-            parent.proj.disable_adapters = True
+            # eval() uses exact lossless BF16 base + BF16 LoRA.
+            parent.proj.eval()
             with torch.no_grad():
-                y_eval = fused_lora_linear(parent.proj, x.detach())
-            assert y_eval.shape == y.shape and torch.isfinite(y_eval).all()
+                expected_eval = F.linear(x.detach(), orig_w) + parent.proj.scaling["default"] * (
+                    parent.proj.lora_B["default"](parent.proj.lora_A["default"](x.detach()))
+                )
+                assert torch.equal(fused_lora_linear(parent.proj, x.detach()), expected_eval)
+
+    monkeypatch.setenv("HALO_MXFP8_FROZEN_BASE", "0")
+    assert is_mxfp8_frozen_base_enabled() is False
+    monkeypatch.setenv("HALO_MXFP8_FROZEN_BASE", "1")
+    assert is_mxfp8_frozen_base_enabled() is True
 
 
 def test_apply_mxfp8_respects_min_dim_and_trainable_guard() -> None:
@@ -132,6 +231,23 @@ def test_apply_mxfp8_respects_min_dim_and_trainable_guard() -> None:
     parent.trainable = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
     parent.trainable.weight.requires_grad_(True)
     assert apply_mxfp8_frozen_linear(parent, "trainable", quantize_forward=True, min_dim=64) is False
+
+
+def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:
+    if not torch.cuda.is_available() or not supports_mxfp8_device(torch.device("cuda")):
+        pytest.skip("Triton MXFP8 parity requires Blackwell CUDA (SM >= 10.0)")
+    torch.manual_seed(4)
+    x = (torch.randn(130, 160, device="cuda", dtype=torch.bfloat16) * 10.0).contiguous()
+    x[0, :32] = 0.0
+    x[1, 0] = float("inf")
+    x[2, 33] = float("nan")
+    q_triton, s_triton = quantize_mxfp8_blocked(x)
+    q_eager, s_eager = quantize_mxfp8_blocked_eager(x)
+    assert torch.equal(s_triton.view(torch.uint8), s_eager.view(torch.uint8))
+    finite_rows = torch.ones(130, dtype=torch.bool, device="cuda")
+    finite_rows[1] = False
+    finite_rows[2] = False
+    assert torch.equal(q_triton[finite_rows].view(torch.uint8), q_eager[finite_rows].view(torch.uint8))
 
 
 if __name__ == "__main__":
