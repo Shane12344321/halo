@@ -160,8 +160,9 @@ def _quantize_mxfp8_blocked_kernel(
                 other=0.0,
             ).to(tl.float32)
             amax = tl.max(tl.abs(vals), axis=1).to(tl.float32)
-            amax_bits = amax.to(tl.int32, bitcast=True)
-            is_nonfinite = (amax_bits & 0x7F800000) == 0x7F800000
+            # Check nonfinite per element directly since tl.max ignores NaN by default.
+            val_bits = vals.to(tl.int32, bitcast=True)
+            is_nonfinite = tl.max(((val_bits & 0x7F800000) == 0x7F800000).to(tl.int32), axis=1) != 0
             # Round-up e8m0 scale via exact IEEE-754 bit math so no finite element saturates E4M3_MAX.
             ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38).to(tl.float32)
             bits = ratio.to(tl.int32, bitcast=True)
