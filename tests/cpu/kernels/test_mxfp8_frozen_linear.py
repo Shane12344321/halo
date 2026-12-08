@@ -245,17 +245,23 @@ def test_mismatched_safetensors_ref_is_rejected(tmp_path) -> None:
     shard = tmp_path / "bad_val.safetensors"
     save_file({"proj.weight": bad_w}, str(shard))
     with pytest.raises(ValueError, match="does not match"):
-        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard), "proj.weight"))
+        Mxfp8FrozenLinear.from_linear(
+            lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard), "proj.weight")
+        )
     # Wrong dtype
     shard_dt = tmp_path / "bad_dtype.safetensors"
     save_file({"proj.weight": lin.weight.detach().float()}, str(shard_dt))
     with pytest.raises(ValueError, match="does not match"):
-        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard_dt), "proj.weight"))
+        Mxfp8FrozenLinear.from_linear(
+            lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard_dt), "proj.weight")
+        )
     # Wrong shape
     shard_sh = tmp_path / "bad_shape.safetensors"
     save_file({"proj.weight": torch.zeros((64, 128), dtype=torch.bfloat16)}, str(shard_sh))
     with pytest.raises(ValueError, match="does not match"):
-        Mxfp8FrozenLinear.from_linear(lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard_sh), "proj.weight"))
+        Mxfp8FrozenLinear.from_linear(
+            lin, quantize_forward=True, weight_ref=SafetensorsWeightRef(str(shard_sh), "proj.weight")
+        )
 
 
 def test_conversion_preserves_rng_state_and_env_flags(monkeypatch) -> None:
@@ -289,6 +295,112 @@ def test_apply_mxfp8_respects_min_dim_and_trainable_guard() -> None:
     parent.trainable = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
     parent.trainable.weight.requires_grad_(True)
     assert apply_mxfp8_frozen_linear(parent, "trainable", quantize_forward=True, min_dim=64) is False
+
+
+def test_unwrapped_peft_base_linear_triggers_zero_disk_reads_on_save(tmp_path, monkeypatch) -> None:
+    torch.manual_seed(7)
+    peft_root = nn.Module()
+    peft_root.base_model = nn.Module()
+    peft_root.base_model.model = nn.Module()
+    peft_root.base_model.model.gate_proj = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    peft_root.base_model.model.gate_proj.weight.requires_grad_(False)
+    ref_w = peft_root.base_model.model.gate_proj.weight.detach().clone()
+
+    shard = tmp_path / "model.safetensors"
+    save_file({"gate_proj.weight": ref_w}, str(shard))
+    ref = SafetensorsWeightRef(path=str(shard), key="gate_proj.weight")
+
+    assert (
+        apply_mxfp8_frozen_linear(
+            peft_root.base_model.model, "gate_proj", quantize_forward=True, min_dim=64, weight_ref=ref
+        )
+        is True
+    )
+    assert isinstance(peft_root.base_model.model.gate_proj, Mxfp8FrozenLinear)
+
+    opens = 0
+    real_safe_open = mxfp8_mod.safe_open
+
+    def counting_safe_open(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_safe_open(*args, **kwargs)
+
+    monkeypatch.setattr(mxfp8_mod, "safe_open", counting_safe_open)
+
+    sd = peft_root.state_dict()
+    assert opens == 0
+    assert "base_model.model.gate_proj.weight" not in sd
+
+    assert restore_mxfp8_frozen_linears(peft_root) == 1
+    assert opens == 1
+    assert torch.equal(peft_root.state_dict()["base_model.model.gate_proj.weight"], ref_w)
+
+
+def test_fused_mxfp8_lora_backward_matches_bf16_reference() -> None:
+    for dropout_p in (0.0, 0.05):
+        for quantize_forward in (True, False):
+            torch.manual_seed(11)
+            ref_mod = _StubLoraLinear(128, 96, rank=8, dropout_p=dropout_p)
+            mxfp8_parent = nn.Module()
+            mxfp8_parent.proj = _StubLoraLinear(128, 96, rank=8, dropout_p=dropout_p)
+            mxfp8_parent.proj.load_state_dict(ref_mod.state_dict())
+            assert (
+                apply_mxfp8_frozen_linear(mxfp8_parent, "proj", quantize_forward=quantize_forward, min_dim=64) is True
+            )
+
+            x_ref = torch.randn(2, 16, 128, dtype=torch.bfloat16, requires_grad=True)
+            x_mx = x_ref.detach().clone().requires_grad_(True)
+            g_out = torch.randn(2, 16, 96, dtype=torch.bfloat16)
+
+            torch.manual_seed(99)
+            y_ref = fused_lora_linear(ref_mod, x_ref)
+            y_ref.backward(g_out)
+
+            torch.manual_seed(99)
+            y_mx = fused_lora_linear(mxfp8_parent.proj, x_mx)
+            y_mx.backward(g_out)
+
+            for name, got, want in (
+                ("d_x", x_mx.grad, x_ref.grad),
+                ("d_A", mxfp8_parent.proj.lora_A["default"].weight.grad, ref_mod.lora_A["default"].weight.grad),
+                ("d_B", mxfp8_parent.proj.lora_B["default"].weight.grad, ref_mod.lora_B["default"].weight.grad),
+            ):
+                cos = float(F.cosine_similarity(got.flatten().float(), want.flatten().float(), dim=0))
+                rel = float((got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-12))
+                assert cos > 0.99, f"{name} cosine too low: {cos}"
+                assert rel < 0.08, f"{name} rel error too high: {rel}"
+
+
+def test_tier_b_minus_kv_projection_selection(monkeypatch) -> None:
+    torch.manual_seed(13)
+    mlp = nn.Module()
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        setattr(mlp, attr, _StubLoraLinear(128, 128, rank=8))
+    attn = nn.Module()
+    for attr in ("q_proj", "o_proj"):
+        setattr(attn, attr, _StubLoraLinear(128, 128, rank=8))
+    attn.gate_proj = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
+    attn.gate_proj.weight.requires_grad_(False)
+    for attr in ("k_proj", "v_proj"):
+        setattr(attn, attr, _StubLoraLinear(128, 64, rank=8))
+
+    monkeypatch.setattr(mxfp8_mod, "supports_mxfp8_device", lambda _dev: True)
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        assert apply_mxfp8_frozen_linear(mlp, attr, quantize_forward=True, min_dim=128) is True
+    for attr in ("q_proj", "gate_proj", "o_proj"):
+        assert apply_mxfp8_frozen_linear(attn, attr, quantize_forward=True, min_dim=128) is True
+    for attr in ("k_proj", "v_proj"):
+        assert apply_mxfp8_frozen_linear(attn, attr, quantize_forward=True, min_dim=128) is False
+
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        base = getattr(mlp, attr).base_layer
+        assert isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward is True
+    assert isinstance(attn.q_proj.base_layer, Mxfp8FrozenLinear) and attn.q_proj.base_layer.quantize_forward is True
+    assert isinstance(attn.o_proj.base_layer, Mxfp8FrozenLinear) and attn.o_proj.base_layer.quantize_forward is True
+    assert isinstance(attn.gate_proj, Mxfp8FrozenLinear) and attn.gate_proj.quantize_forward is True
+    assert type(attn.k_proj.base_layer) is nn.Linear
+    assert type(attn.v_proj.base_layer) is nn.Linear
 
 
 def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:

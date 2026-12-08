@@ -556,7 +556,9 @@ def _attention_forward(
         query_states = q_out.transpose(1, 2)
         key_states = k_out.transpose(1, 2)
     else:
-        query_states = fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape).transpose(1, 2)
+        query_states = (
+            fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape).transpose(1, 2)
+        )
         key_states = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape).transpose(1, 2)
         query_states = self.qk_norm(query_states) * self.qk_scale_factor
         key_states = self.qk_norm(key_states)
