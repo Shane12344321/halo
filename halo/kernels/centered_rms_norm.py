@@ -535,9 +535,10 @@ class _CenteredRMSNormResidualNorm(torch.autograd.Function):
 
 
 def centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    x_f = x.float()
+    calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    x_f = x.to(calc_dtype)
     normed = x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + eps)
-    return (normed * (1.0 + weight.float())).type_as(x)
+    return (normed * (1.0 + weight.to(calc_dtype))).type_as(x)
 
 
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
