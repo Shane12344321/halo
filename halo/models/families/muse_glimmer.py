@@ -22,6 +22,13 @@ from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
+from halo.kernels.mxfp8_frozen_linear import (
+    Mxfp8FrozenLinear,
+    apply_mxfp8_frozen_linear,
+    quantize_mxfp8_blocked,
+    supports_mxfp8_device,
+    warm_mxfp8_frozen_linear,
+)
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
 from halo.models.cuda_graph_backbone import clear_backbone_graph_runner, get_backbone_graph_runner
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -470,9 +477,21 @@ def _conditional_generation_forward(
     )
 
 
+def _has_quantized_mxfp8_forward(module: nn.Module) -> bool:
+    base = getattr(module, "base_layer", module)
+    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward
+
+
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    gate = fused_lora_linear(self.gate_proj, x)
-    up = fused_lora_linear(self.up_proj, x)
+    x_mxfp8 = None
+    if (
+        x.dtype == torch.bfloat16
+        and _has_quantized_mxfp8_forward(self.gate_proj)
+        and _has_quantized_mxfp8_forward(self.up_proj)
+    ):
+        x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, x.shape[-1]))
+    gate = fused_lora_linear(self.gate_proj, x, x_mxfp8=x_mxfp8)
+    up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
     glu = getattr(self, "_halo_glu_combine", None)
     if glu is None:
         glu = resolve_fused_glu_mul(self.act_fn)
@@ -567,11 +586,42 @@ def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
 def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
     """Underlying local weight tensor of a plain or PEFT-wrapped linear, safe under TP DTensor."""
     base = getattr(module, "base_layer", module)
+    if isinstance(base, Mxfp8FrozenLinear):
+        return None
     weight = getattr(base, "weight", None)
     if weight is None:
         return None
     local = getattr(weight, "_local_tensor", None)
     return local if isinstance(local, torch.Tensor) else weight
+
+
+def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> None:
+    """Convert frozen BF16 MLP (fwd+dgrad) and large attention (dgrad-only) base weights to MXFP8 on single-GPU
+    Blackwell after kernel warmup, dropping duplicate BF16 MLP weights from HBM."""
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        return
+    if any(hasattr(m, "_get_fsdp_state") for m in model.modules()):
+        return
+    converted_devices: set[torch.device] = set()
+    for module in model.modules():
+        if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
+            w = _local_linear_weight(module.gate_proj)
+            if w is None or not supports_mxfp8_device(w.device):
+                continue
+            for attr in ("gate_proj", "up_proj", "down_proj"):
+                if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True):
+                    converted_devices.add(w.device)
+        elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
+            wq = _local_linear_weight(module.q_proj)
+            if wq is None or not supports_mxfp8_device(wq.device):
+                continue
+            for attr in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
+                if apply_mxfp8_frozen_linear(module, attr, quantize_forward=False):
+                    converted_devices.add(wq.device)
+    for device in converted_devices:
+        warm_mxfp8_frozen_linear(device, torch.bfloat16)
+    if converted_devices and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
@@ -626,6 +676,8 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
                     eps=module.qk_norm.eps,
                     qk_scale=module.qk_scale_factor,
                 )
+
+    _prepare_muse_glimmer_mxfp8_frozen_linears(model)
 
 
 def _is_fusable_centered_norm(module: nn.Module) -> bool:

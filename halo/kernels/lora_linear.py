@@ -10,6 +10,12 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.kernels.mxfp8_frozen_linear import (
+    Mxfp8FrozenLinear,
+    mxfp8_scaled_mm,
+    quantize_mxfp8_blocked,
+)
+
 _SIGMOID_MUL_BLOCK = 1024
 
 
@@ -184,6 +190,125 @@ class _FusedLoraLinearNoDropFn(torch.autograd.Function):
         return d_x, d_w, d_a, d_b, None
 
 
+class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
+    """Fused vanilla LoRA over :class:`Mxfp8FrozenLinear`: frozen base fprop (optional) and dgrad run in MXFP8 while
+    LoRA adapters and their gradients stay in BF16."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        x_drop: torch.Tensor,
+        x_q: torch.Tensor | None,
+        x_scale: torch.Tensor | None,
+        weight_bf16: torch.Tensor | None,
+        weight_q: torch.Tensor | None,
+        weight_scale: torch.Tensor | None,
+        weight_t_q: torch.Tensor,
+        weight_t_scale: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        scaling: float,
+        out_features: int,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        x_drop_2d = x_drop.reshape(-1, orig_shape[-1])
+        a_out = torch.mm(x_drop_2d, lora_a.t())
+        if weight_q is not None and weight_scale is not None:
+            if x_q is None or x_scale is None:
+                x_q, x_scale = quantize_mxfp8_blocked(x_2d)
+            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
+        else:
+            out = torch.mm(x_2d, weight_bf16.t())
+        out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
+        ctx.save_for_backward(x_drop_2d, a_out, weight_t_q, weight_t_scale, lora_a, lora_b)
+        ctx.scaling = scaling
+        ctx.orig_shape = orig_shape
+        ctx.out_features = out_features
+        return out.view(*orig_shape[:-1], out_features)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_drop_2d, a_out, weight_t_q, weight_t_scale, lora_a, lora_b = ctx.saved_tensors
+        scaling = ctx.scaling
+        g_2d = grad_out.reshape(-1, ctx.out_features)
+        needs_x = ctx.needs_input_grad[0]
+        needs_x_drop = ctx.needs_input_grad[1]
+        needs_a = ctx.needs_input_grad[9]
+        needs_b = ctx.needs_input_grad[10]
+
+        if needs_x:
+            g_q, g_scale = quantize_mxfp8_blocked(g_2d)
+            d_x = mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=grad_out.dtype).view(
+                ctx.orig_shape
+            )
+        else:
+            d_x = None
+        d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x_drop or needs_a) else None
+        d_x_drop = torch.mm(d_a_scaled, lora_a).view(ctx.orig_shape) if needs_x_drop else None
+        d_a = torch.mm(d_a_scaled.t(), x_drop_2d) if needs_a else None
+        d_b = torch.mm(g_2d.t(), a_out * scaling) if needs_b else None
+        return d_x, d_x_drop, None, None, None, None, None, None, None, d_a, d_b, None, None
+
+
+class _FusedMxfp8LoraLinearNoDropFn(torch.autograd.Function):
+    """Fused vanilla LoRA over :class:`Mxfp8FrozenLinear` when dropout is inactive."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        x_q: torch.Tensor | None,
+        x_scale: torch.Tensor | None,
+        weight_bf16: torch.Tensor | None,
+        weight_q: torch.Tensor | None,
+        weight_scale: torch.Tensor | None,
+        weight_t_q: torch.Tensor,
+        weight_t_scale: torch.Tensor,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        scaling: float,
+        out_features: int,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        a_out = torch.mm(x_2d, lora_a.t())
+        if weight_q is not None and weight_scale is not None:
+            if x_q is None or x_scale is None:
+                x_q, x_scale = quantize_mxfp8_blocked(x_2d)
+            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
+        else:
+            out = torch.mm(x_2d, weight_bf16.t())
+        out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
+        ctx.save_for_backward(x_2d, a_out, weight_t_q, weight_t_scale, lora_a, lora_b)
+        ctx.scaling = scaling
+        ctx.orig_shape = orig_shape
+        ctx.out_features = out_features
+        return out.view(*orig_shape[:-1], out_features)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, a_out, weight_t_q, weight_t_scale, lora_a, lora_b = ctx.saved_tensors
+        scaling = ctx.scaling
+        g_2d = grad_out.reshape(-1, ctx.out_features)
+        needs_x = ctx.needs_input_grad[0]
+        needs_a = ctx.needs_input_grad[8]
+        needs_b = ctx.needs_input_grad[9]
+
+        d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x or needs_a) else None
+        if needs_x:
+            g_q, g_scale = quantize_mxfp8_blocked(g_2d)
+            d_x = mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=grad_out.dtype)
+            d_x.addmm_(d_a_scaled, lora_a)
+            d_x = d_x.view(ctx.orig_shape)
+        else:
+            d_x = None
+        d_a = torch.mm(d_a_scaled.t(), x_2d) if needs_a else None
+        d_b = torch.mm(g_2d.t(), a_out * scaling) if needs_b else None
+        return d_x, None, None, None, None, None, None, None, d_a, d_b, None, None
+
+
 def _is_plain_linear(module: object) -> bool:
     return (
         isinstance(module, nn.Linear)
@@ -195,9 +320,17 @@ def _is_plain_linear(module: object) -> bool:
     )
 
 
+def _is_mxfp8_base(module: object) -> bool:
+    return (
+        isinstance(module, Mxfp8FrozenLinear)
+        and not module._forward_pre_hooks
+        and not module._forward_hooks
+    )
+
+
 def _extract_vanilla_lora(
     module: nn.Module, x: torch.Tensor
-) -> tuple[nn.Linear, nn.Linear, nn.Linear, nn.Module, float] | None:
+) -> tuple[nn.Linear | Mxfp8FrozenLinear, nn.Linear, nn.Linear, nn.Module, float] | None:
     """``(base_layer, lora_A, lora_B, dropout, scaling)`` if ``module`` is an active single-adapter vanilla PEFT LoRA
     linear with plain unhooked bias-free tensors matching ``x.dtype``; else ``None``."""
     base = getattr(module, "base_layer", None)
@@ -230,21 +363,67 @@ def _extract_vanilla_lora(
         return None
     lora_a = lora_a_dict[adapter]
     lora_b = module.lora_B[adapter]
-    if not (_is_plain_linear(base) and _is_plain_linear(lora_a) and _is_plain_linear(lora_b)):
+    if not (_is_plain_linear(lora_a) and _is_plain_linear(lora_b)):
         return None
-    if not (x.dtype == base.weight.dtype == lora_a.weight.dtype == lora_b.weight.dtype):
+    if _is_plain_linear(base):
+        base_dtype = base.weight.dtype
+    elif _is_mxfp8_base(base):
+        base_dtype = base.orig_dtype
+    else:
+        return None
+    if not (x.dtype == base_dtype == lora_a.weight.dtype == lora_b.weight.dtype):
         return None
     return base, lora_a, lora_b, dropout_mod, float(module.scaling[adapter])
 
 
-def fused_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def fused_lora_linear(
+    module: nn.Module,
+    x: torch.Tensor,
+    *,
+    x_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
     """Fast path for a vanilla single-adapter PEFT LoRA linear; falls back to ``module(x)`` for plain linears,
     disabled/merged/multi-adapter/variant LoRA, biased/sharded/hooked layers, or mismatched dtypes."""
     parts = _extract_vanilla_lora(module, x)
     if parts is None:
         return module(x)
     base, lora_a, lora_b, dropout_mod, scaling = parts
-    if isinstance(dropout_mod, nn.Dropout) and dropout_mod.p > 0.0 and dropout_mod.training:
+    has_drop = isinstance(dropout_mod, nn.Dropout) and dropout_mod.p > 0.0 and dropout_mod.training
+    if isinstance(base, Mxfp8FrozenLinear):
+        x_q, x_scale = x_mxfp8 if x_mxfp8 is not None else (None, None)
+        w_bf16 = None if base.quantize_forward else base._parameters["weight"]
+        if has_drop:
+            x_drop = F.dropout(x, p=dropout_mod.p, training=True)
+            return _FusedMxfp8LoraLinearFn.apply(
+                x,
+                x_drop,
+                x_q,
+                x_scale,
+                w_bf16,
+                base.weight_q,
+                base.weight_scale,
+                base.weight_t_q,
+                base.weight_t_scale,
+                lora_a.weight,
+                lora_b.weight,
+                scaling,
+                base.out_features,
+            )
+        return _FusedMxfp8LoraLinearNoDropFn.apply(
+            x,
+            x_q,
+            x_scale,
+            w_bf16,
+            base.weight_q,
+            base.weight_scale,
+            base.weight_t_q,
+            base.weight_t_scale,
+            lora_a.weight,
+            lora_b.weight,
+            scaling,
+            base.out_features,
+        )
+    if has_drop:
         x_drop = F.dropout(x, p=dropout_mod.p, training=True)
         return _FusedLoraLinearFn.apply(x, x_drop, base.weight, lora_a.weight, lora_b.weight, scaling)
     return _FusedLoraLinearNoDropFn.apply(x, base.weight, lora_a.weight, lora_b.weight, scaling)
