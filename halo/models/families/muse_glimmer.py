@@ -595,14 +595,14 @@ def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
     return local if isinstance(local, torch.Tensor) else weight
 
 
-def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> None:
+def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
     """Convert frozen BF16 MLP (fwd+dgrad) and large attention (dgrad-only) base weights to MXFP8 on single-GPU
-    Blackwell after kernel warmup, dropping duplicate BF16 MLP weights from HBM."""
+    Blackwell, dropping duplicate BF16 MLP weights from HBM. Returns the number of converted linears."""
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-        return
+        return 0
     if any(hasattr(m, "_get_fsdp_state") for m in model.modules()):
-        return
-    converted_devices: set[torch.device] = set()
+        return 0
+    converted = 0
     for module in model.modules():
         if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
             w = _local_linear_weight(module.gate_proj)
@@ -610,18 +610,17 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> None:
                 continue
             for attr in ("gate_proj", "up_proj", "down_proj"):
                 if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True):
-                    converted_devices.add(w.device)
+                    converted += 1
         elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
             wq = _local_linear_weight(module.q_proj)
             if wq is None or not supports_mxfp8_device(wq.device):
                 continue
             for attr in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
                 if apply_mxfp8_frozen_linear(module, attr, quantize_forward=False):
-                    converted_devices.add(wq.device)
-    for device in converted_devices:
-        warm_mxfp8_frozen_linear(device, torch.bfloat16)
-    if converted_devices and torch.cuda.is_available():
+                    converted += 1
+    if converted > 0 and torch.cuda.is_available():
         torch.cuda.empty_cache()
+    return converted
 
 
 def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
@@ -677,7 +676,9 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
                     qk_scale=module.qk_scale_factor,
                 )
 
-    _prepare_muse_glimmer_mxfp8_frozen_linears(model)
+    for _dtype, device in seen_sigmoid:
+        if _dtype == torch.bfloat16 and supports_mxfp8_device(device):
+            warm_mxfp8_frozen_linear(device, torch.bfloat16)
 
 
 def _is_fusable_centered_norm(module: nn.Module) -> bool:
@@ -844,11 +845,14 @@ def _text_model_forward(self, *args, **kwargs):
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
     layers = list(self.layers[: self.config.num_hidden_layers])
-    if (
-        not layers
-        or not all(getattr(layer, "gradient_checkpointing", False) for layer in layers)
-        or any(hasattr(layer, "_get_fsdp_state") for layer in layers)
-    ):
+    if not layers or any(hasattr(layer, "_get_fsdp_state") for layer in layers):
+        return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+
+    if not getattr(self, "_halo_mxfp8_prepared", False):
+        self._halo_mxfp8_prepared = True
+        _prepare_muse_glimmer_mxfp8_frozen_linears(self)
+
+    if not all(getattr(layer, "gradient_checkpointing", False) for layer in layers):
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
     graph_mode = getattr(self, _ROW_CHUNK_GRAPH_MODE_ATTR, None)
