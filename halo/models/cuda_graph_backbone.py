@@ -3,6 +3,7 @@ training, keeping step 1 eager, detaching aliased static grads before replay, an
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Sequence
 
@@ -17,6 +18,8 @@ logger = logging.getLogger(__name__)
 _GRAPH_MEMORY_FRACTION = 0.82
 _FLASH_ATTENTION_IMPLS = frozenset({"flash_attention_2", "flash_attention_4"})
 _RUNNER_ATTR = "_halo_cuda_graph_runner"
+_ADAPTER_ATTRS = ("disable_adapters", "merged", "active_adapters")
+_ADAPTER_ATTR_SET = frozenset(_ADAPTER_ATTRS)
 
 
 class _DecoderStack(nn.Module):
@@ -67,17 +70,54 @@ def _is_standard_sequential_positions(position_ids: object, bsz: int, seq_len: i
     return bool(torch.equal(position_ids, expected))
 
 
-def _resolve_adapter_state(modules: Sequence[nn.Module]) -> tuple[tuple[int, tuple[str, ...]], ...] | None:
-    """Return active-adapter fingerprint across submodules, or ``None`` if any adapter is disabled or merged."""
+@functools.cache
+def _has_class_adapter_attrs(cls: type) -> bool:
+    return any(hasattr(cls, name) for name in _ADAPTER_ATTRS)
+
+
+def _get_adapter_attrs(mod: nn.Module) -> tuple[object, object, object]:
+    """``getattr(mod, name, None)`` for each of :data:`_ADAPTER_ATTRS`, skipping ``nn.Module.__getattr__`` (which
+    formats and raises an error on every miss) on a module that holds none of them."""
+    if (
+        _has_class_adapter_attrs(type(mod))
+        or not mod.__dict__.keys().isdisjoint(_ADAPTER_ATTR_SET)
+        or not mod._modules.keys().isdisjoint(_ADAPTER_ATTR_SET)
+        or not mod._parameters.keys().isdisjoint(_ADAPTER_ATTR_SET)
+        or not mod._buffers.keys().isdisjoint(_ADAPTER_ATTR_SET)
+    ):
+        return tuple(getattr(mod, name, None) for name in _ADAPTER_ATTRS)
+    return None, None, None
+
+
+def _resolve_graph_state(
+    roots: Sequence[nn.Module],
+) -> tuple[tuple[tuple[int, tuple[str, ...]], ...], tuple[nn.Parameter, ...]] | None:
+    """Return ``(active-adapter fingerprint, trainable parameters)`` over each root's submodules in ``modules()``
+    and ``parameters()`` order, or ``None`` if any adapter is disabled or merged."""
+    # One walk per step before every replay, so it stays off named_modules' per-module prefix strings.
     state: list[tuple[int, tuple[str, ...]]] = []
-    for root in modules:
-        for mod in root.modules():
-            if getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False):
+    trainable: list[nn.Parameter] = []
+    for root in roots:
+        seen_modules: set[int] = set()
+        seen_params: set[int] = set()
+        pending = [root]
+        while pending:
+            mod = pending.pop()
+            if id(mod) in seen_modules:
+                continue
+            seen_modules.add(id(mod))
+            disabled, merged, active = _get_adapter_attrs(mod)
+            if disabled or merged:
                 return None
-            active = getattr(mod, "active_adapters", None)
             if active is not None:
                 state.append((id(mod), tuple(active)))
-    return tuple(state)
+            for p in mod._parameters.values():
+                if p is not None and id(p) not in seen_params:
+                    seen_params.add(id(p))
+                    if p.requires_grad:
+                        trainable.append(p)
+            pending.extend(child for child in reversed(mod._modules.values()) if child is not None)
+    return tuple(state), tuple(trainable)
 
 
 class StaticBackboneGraphRunner:
@@ -168,9 +208,10 @@ class StaticBackboneGraphRunner:
         if not _is_standard_sequential_positions(position_ids, bsz, seq_len, device):
             return _reject()
 
-        adapter_state = _resolve_adapter_state((*layers, text_model.norm))
-        if adapter_state is None:
+        graph_state = _resolve_graph_state((*layers, text_model.norm))
+        if graph_state is None:
             return _reject()
+        adapter_state, trainable_params = graph_state
 
         hidden_states = text_model.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         if not hidden_states.is_cuda or hidden_states.dtype == torch.float64:
@@ -181,9 +222,6 @@ class StaticBackboneGraphRunner:
         cos = cos.contiguous()
         sin = sin.contiguous()
 
-        trainable_params = tuple(
-            p for mod in (*layers, text_model.norm) for p in mod.parameters() if p.requires_grad
-        )
         trainable_ids = tuple(id(p) for p in trainable_params)
         key = (
             bsz,
