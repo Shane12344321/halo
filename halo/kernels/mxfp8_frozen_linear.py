@@ -315,24 +315,35 @@ def _verify_safetensors_weight_ref(ref: SafetensorsWeightRef, w: torch.Tensor) -
     if not os.path.isfile(ref.path):
         return False
     try:
-        with safe_open(ref.path, framework="pt", device="cpu") as fh:
+        # Read onto the weight's own device so the comparison never copies the live weight to the host.
+        with safe_open(ref.path, framework="pt", device=str(w.device)) as fh:
             disk_w = fh.get_tensor(ref.key)
             if disk_w.shape != w.shape or disk_w.dtype != w.dtype:
                 return False
-            if not torch.equal(disk_w, w.detach().cpu()):
+            if not torch.equal(disk_w, w.detach()):
                 return False
     except (OSError, KeyError, RuntimeError, ValueError):
         return False
     return True
 
 
+def _resolve_lossless_backing(
+    w: torch.Tensor, verified_ref: SafetensorsWeightRef | None
+) -> tuple[SafetensorsWeightRef | None, torch.Tensor | None] | None:
+    """``(ref, cpu copy)`` that keeps a forward-quantized weight lossless, or ``None`` when neither is available."""
+    if verified_ref is not None:
+        return verified_ref, None
+    if w.numel() * w.element_size() <= _MAX_CPU_BACKUP_BYTES:
+        return None, w.detach().to("cpu", copy=True)
+    return None
+
+
 def _in_peft_adapter_save() -> bool:
     """True when ``state_dict()`` was entered from PEFT's adapter-only save (``get_peft_model_state_dict``)."""
+    # Walk to the stack root: state_dict recursion depth grows with module nesting, so any fixed cap can miss PEFT.
     frame = inspect.currentframe()
     try:
-        for _ in range(16):
-            if frame is None:
-                return False
+        while frame is not None:
             if frame.f_code.co_name == "get_peft_model_state_dict":
                 return True
             frame = frame.f_back
@@ -424,23 +435,33 @@ class Mxfp8FrozenLinear(nn.Module):
             raise ValueError(
                 f"Mxfp8FrozenLinear requires dims divisible by {MXFP8_BLOCK_SIZE}, got {(out_features, in_features)}"
             )
-        cpu_weight: torch.Tensor | None = None
-        resolved_ref: SafetensorsWeightRef | None = None
+        backing: tuple[SafetensorsWeightRef | None, torch.Tensor | None] = (None, None)
         if quantize_forward:
-            if weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, w.data):
-                resolved_ref = weight_ref
-            elif weight_ref is not None:
+            if weight_ref is not None and not _verify_safetensors_weight_ref(weight_ref, w.data):
                 raise ValueError(
                     f"SafetensorsWeightRef {weight_ref.key!r} in {weight_ref.path!r} does not match the in-memory "
                     f"weight (shape {tuple(w.shape)}, dtype {w.dtype}); refusing to drop BF16 weight."
                 )
-            elif w.numel() * w.element_size() <= _MAX_CPU_BACKUP_BYTES:
-                cpu_weight = w.data.detach().to("cpu", copy=True)
-            else:
+            resolved = _resolve_lossless_backing(w.data, weight_ref)
+            if resolved is None:
                 raise ValueError(
                     "Mxfp8FrozenLinear(quantize_forward=True) requires a verified safetensors weight_ref for tensors "
                     f"larger than {_MAX_CPU_BACKUP_BYTES} bytes to keep checkpoints and merge lossless."
                 )
+            backing = resolved
+        return cls._quantized(linear, quantize_forward=quantize_forward, backing=backing)
+
+    @classmethod
+    def _quantized(
+        cls,
+        linear: nn.Linear,
+        *,
+        quantize_forward: bool,
+        backing: tuple[SafetensorsWeightRef | None, torch.Tensor | None],
+    ) -> Mxfp8FrozenLinear:
+        w = linear.weight
+        out_features, in_features = w.shape
+        resolved_ref, cpu_weight = backing
         devices = [w.device] if w.is_cuda else []
         with torch.random.fork_rng(devices=devices), torch.no_grad():
             wt_q, wt_scale = quantize_mxfp8_blocked(w.data.t().contiguous())
@@ -639,40 +660,21 @@ def apply_mxfp8_frozen_linear(
     if target is None or isinstance(target, Mxfp8FrozenLinear):
         return False
     base = getattr(target, "base_layer", None)
-    if base is not None:
-        if isinstance(base, Mxfp8FrozenLinear) or not _is_eligible_frozen_linear(base, min_dim=min_dim):
-            return False
-        verified_ref = (
-            weight_ref
-            if (weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, base.weight.data))
-            else None
-        )
-        can_drop = (
-            verified_ref is not None or base.weight.numel() * base.weight.element_size() <= _MAX_CPU_BACKUP_BYTES
-        )
-        effective_q_fwd = quantize_forward and can_drop
-        target.base_layer = Mxfp8FrozenLinear.from_linear(
-            base, quantize_forward=effective_q_fwd, weight_ref=verified_ref if effective_q_fwd else None
-        )
-        return True
-    if not _is_eligible_frozen_linear(target, min_dim=min_dim):
+    linear = target if base is None else base
+    if isinstance(linear, Mxfp8FrozenLinear) or not _is_eligible_frozen_linear(linear, min_dim=min_dim):
         return False
-    verified_ref = (
-        weight_ref
-        if (weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, target.weight.data))
-        else None
+    w = linear.weight.data
+    backing = None
+    if quantize_forward:
+        verified_ref = weight_ref if weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, w) else None
+        backing = _resolve_lossless_backing(w, verified_ref)
+    converted = Mxfp8FrozenLinear._quantized(
+        linear, quantize_forward=backing is not None, backing=backing or (None, None)
     )
-    can_drop = (
-        verified_ref is not None or target.weight.numel() * target.weight.element_size() <= _MAX_CPU_BACKUP_BYTES
-    )
-    effective_q_fwd = quantize_forward and can_drop
-    setattr(
-        parent,
-        attr,
-        Mxfp8FrozenLinear.from_linear(
-            target, quantize_forward=effective_q_fwd, weight_ref=verified_ref if effective_q_fwd else None
-        ),
-    )
+    if base is None:
+        setattr(parent, attr, converted)
+    else:
+        target.base_layer = converted
     return True
 
 
