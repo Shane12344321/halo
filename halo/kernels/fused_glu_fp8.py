@@ -29,34 +29,38 @@ def supports_fp8_saved_glu(width: int) -> bool:
 
 
 @triton.jit
-def _quantize_blocks(vals):
-    """MXFP8 codes and e8m0 scales of a ``[blocks, 32]`` fp32 tile, the arithmetic of ``quantize_mxfp8_blocked``:
-    the round-up scale keeps every finite element within e4m3's 448, and a block holding Inf or NaN gets scale 255."""
-    amax = tl.max(tl.abs(vals), axis=1)
+def _quantize_blocks(vals, NB: tl.constexpr):
+    """MXFP8 codes and e8m0 scales of a ``[NB, 32]`` fp32 tile, the arithmetic of ``quantize_mxfp8_blocked``: the
+    round-up scale keeps every finite element within e4m3's 448, and a block holding Inf or NaN gets scale 255. Every
+    step with a Python float is cast back to fp32, since the interpreter would otherwise carry it in fp64."""
+    amax = tl.max(tl.abs(vals), axis=1).to(tl.float32)
     val_bits = vals.to(tl.int32, bitcast=True)
     is_nonfinite = tl.max(((val_bits & 0x7F800000) == 0x7F800000).to(tl.int32), axis=1) != 0
-    ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38)
+    ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38).to(tl.float32)
     bits = ratio.to(tl.int32, bitcast=True)
-    biased_exp = tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 254)
+    biased_exp = tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 254).to(tl.int32)
+    inv_bits = ((254 - biased_exp) << 23).to(tl.int32)
     inv_scale = tl.where(
-        biased_exp < 254, ((254 - biased_exp) << 23).to(tl.float32, bitcast=True), 5.877471754111438e-39
+        biased_exp < 254,
+        inv_bits.to(tl.float32, bitcast=True),
+        tl.full([NB], 5.877471754111438e-39, dtype=tl.float32),
     )
-    codes = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
-    scales = tl.where(is_nonfinite, 255, biased_exp).to(tl.uint8)
+    codes = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(tl.float32).to(tl.float8e4nv)
+    scales = tl.where(is_nonfinite, tl.full([NB], 255, dtype=tl.uint8), biased_exp.to(tl.uint8))
     return codes, scales
 
 
 @triton.jit
-def _dequantize_blocks(codes, scales):
-    """fp32 values of a ``[blocks, 32]`` code tile under its ``[blocks]`` e8m0 scales; scale 255 decodes to NaN."""
+def _dequantize_blocks(codes, scales, NB: tl.constexpr):
+    """fp32 values of a ``[NB, 32]`` code tile under its ``[NB]`` e8m0 scales; scale 255 decodes to NaN."""
     scale = (scales.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-    scale = tl.where(scales == 255, float("nan"), scale)
+    scale = tl.where(scales == 255, tl.full([NB], float("nan"), dtype=tl.float32), scale)
     return codes.to(tl.float32) * scale[:, None]
 
 
-# ``n_rows`` changes with every sequence length; specialized, each class of it (1, a multiple of 16, neither) would
-# compile its own binary mid-run.
-@triton.jit(do_not_specialize=["n_rows"])
+# ``n_rows`` changes with every sequence length, and a strided caller's row stride need not match the warm-up's;
+# specialized, each class of them (1, a multiple of 16, neither) would compile its own binary mid-run.
+@triton.jit(do_not_specialize=["n_rows", "stride_gate", "stride_up"])
 def _silu_mul_fp8_fwd_kernel(
     gate_ptr,
     up_ptr,
@@ -85,8 +89,8 @@ def _silu_mul_fp8_fwd_kernel(
         # fused_glu's SiLU forward, operation for operation, so the BF16 output matches it bit for bit.
         out = gate * tl.sigmoid(gate) * up
         tl.store(out_ptr + row * width + cols, out, mask=mask)
-        gate_q, gate_s = _quantize_blocks(gate)
-        up_q, up_s = _quantize_blocks(up)
+        gate_q, gate_s = _quantize_blocks(gate, NB)
+        up_q, up_s = _quantize_blocks(up, NB)
         tl.store(gate_q_ptr + row * width + cols, gate_q, mask=mask)
         tl.store(up_q_ptr + row * width + cols, up_q, mask=mask)
         tl.store(gate_s_ptr + row * n_blocks + blocks, gate_s, mask=block_mask)
@@ -117,8 +121,8 @@ def _silu_mul_fp8_bwd_kernel(
         mask = block_mask[:, None]
         gate_s = tl.load(gate_s_ptr + row * n_blocks + blocks, mask=block_mask, other=0)
         up_s = tl.load(up_s_ptr + row * n_blocks + blocks, mask=block_mask, other=0)
-        gate = _dequantize_blocks(tl.load(gate_q_ptr + row * width + cols, mask=mask, other=0.0), gate_s)
-        up = _dequantize_blocks(tl.load(up_q_ptr + row * width + cols, mask=mask, other=0.0), up_s)
+        gate = _dequantize_blocks(tl.load(gate_q_ptr + row * width + cols, mask=mask, other=0.0), gate_s, NB)
+        up = _dequantize_blocks(tl.load(up_q_ptr + row * width + cols, mask=mask, other=0.0), up_s, NB)
         dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
         # fused_glu's SiLU backward, on the dequantized inputs.
         sigmoid = tl.sigmoid(gate)
