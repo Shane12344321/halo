@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from dataclasses import dataclass
 
 import torch
@@ -20,6 +21,12 @@ from halo.kernels.centered_rms_norm import (
 )
 from halo.kernels.chunked_head_loss import fused_head_cross_entropy, warm_fused_head_cross_entropy
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
+from halo.kernels.fused_glu_fp8 import (
+    FP8_SAVED_BYTES_PER_ELEMENT,
+    silu_mul_fp8_saved,
+    supports_fp8_saved_glu,
+    warm_silu_mul_fp8_saved,
+)
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
@@ -63,6 +70,7 @@ UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 _SAC_BUDGET_FRACTION = 0.88
 _SAC_MIN_RESERVE_BYTES = 6 * (1 << 30)
 ATTN_ONLY_CKPT_ATTR = "_halo_checkpoint_attn_only"
+FP8_SAVED_GLU_ATTR = "_halo_fp8_saved_glu"
 _ROW_CHUNK_GRAPH_MODE_ATTR = "_halo_row_chunk_graph_mode"
 
 _EXPECTED_TEXT_MODEL_PARAMETERS = (
@@ -152,14 +160,22 @@ def _should_use_fused_head_loss(
     return _is_fusable_linear_head(model, model.config.text_config.vocab_size)
 
 
-def _estimate_layer_activation_bytes_per_token(config, elem_bytes: int) -> tuple[int, int]:
+def _estimate_layer_activation_bytes_per_token(
+    config, elem_bytes: int, *, fp8_saved_glu: bool = False
+) -> tuple[int, int]:
+    """``(mlp, attention)`` bytes one token's saved activations take in one uncheckpointed layer; with
+    ``fp8_saved_glu`` the GLU's two saved inputs take their MXFP8 copies' bytes instead."""
     head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
     q_dim = config.num_attention_heads * head_dim
     kv_dim = config.num_key_value_heads * head_dim
     # Calibrated to measured Muse Glimmer 30B LoRA activation footprints (~195 KB/tok MLP, ~135 KB/tok Attn in bf16).
     mlp_elems = int(4.5 * config.hidden_size + 3.5 * config.intermediate_size)
     attn_elems = int(6.0 * config.hidden_size + 5.5 * q_dim + 2.5 * kv_dim)
-    return mlp_elems * elem_bytes, attn_elems * elem_bytes
+    mlp_bytes = mlp_elems * elem_bytes
+    if fp8_saved_glu:
+        glu_elems = 2 * config.intermediate_size
+        mlp_bytes += math.ceil(glu_elems * FP8_SAVED_BYTES_PER_ELEMENT) - glu_elems * elem_bytes
+    return mlp_bytes, attn_elems * elem_bytes
 
 
 def _resolve_muse_glimmer_chunk_rows(
@@ -491,6 +507,23 @@ def _has_quantized_mxfp8_forward(module: nn.Module) -> bool:
     return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward and not base.is_materialized
 
 
+def _glu_combine(mlp: nn.Module) -> GluCombine | None:
+    """The fused combine of ``mlp``'s activation, probed once and latched on the module."""
+    glu = getattr(mlp, "_halo_glu_combine", None)
+    if glu is None:
+        glu = resolve_fused_glu_mul(mlp.act_fn)
+        mlp._halo_glu_combine = glu if glu is not None else False
+    return glu or None
+
+
+def _supports_fp8_saved_glu(layers: list[nn.Module], dtype: torch.dtype) -> bool:
+    return (
+        dtype == torch.bfloat16
+        and all(supports_fp8_saved_glu(layer.mlp.intermediate_size) for layer in layers)
+        and all(_glu_combine(layer.mlp) == GluCombine.silu() for layer in layers)
+    )
+
+
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     x_mxfp8 = None
     if (
@@ -501,11 +534,11 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, x.shape[-1]))
     gate = fused_lora_linear(self.gate_proj, x, x_mxfp8=x_mxfp8)
     up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
-    glu = getattr(self, "_halo_glu_combine", None)
-    if glu is None:
-        glu = resolve_fused_glu_mul(self.act_fn)
-        self._halo_glu_combine = glu if glu is not None else False
-    activated = glu(gate, up) if glu else self.act_fn(gate) * up
+    if getattr(self, FP8_SAVED_GLU_ATTR, False):
+        activated = silu_mul_fp8_saved(gate, up)
+    else:
+        glu = _glu_combine(self)
+        activated = glu(gate, up) if glu else self.act_fn(gate) * up
     return fused_lora_linear(self.down_proj, activated)
 
 
@@ -724,6 +757,8 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 gate = torch.zeros((2, w.shape[0]), device=w.device, dtype=w.dtype, requires_grad=True)
                 up = torch.zeros((2, w.shape[0]), device=w.device, dtype=w.dtype, requires_grad=True)
                 GluCombine.silu()(gate, up).sum().backward()
+                if w.dtype == torch.bfloat16:
+                    warm_silu_mul_fp8_saved(w.shape[0], w.device, w.dtype)
         elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
             wq = _local_linear_weight(module.q_proj)
             wk = _local_linear_weight(module.k_proj)
@@ -853,12 +888,16 @@ def resolve_sac_layer_counts(
     elem_bytes: int,
     total_bytes: int,
     live_bytes: int,
+    fp8_saved_glu: bool = False,
 ) -> tuple[int, int]:
     """Return ``(k_full, k_attn_only)`` trailing layers within the live VRAM budget: ``k_full`` layers skip all
-    checkpointing and the next ``k_attn_only`` layers checkpoint only attention while keeping MLP uncheckpointed."""
+    checkpointing and the next ``k_attn_only`` layers checkpoint only attention while keeping MLP uncheckpointed.
+    ``fp8_saved_glu`` sizes those layers' GLUs as saving MXFP8 copies of their inputs."""
     if num_layers <= 0 or n_tokens <= 0 or elem_bytes <= 0 or total_bytes <= 0:
         return 0, 0
-    mlp_per_tok, attn_per_tok = _estimate_layer_activation_bytes_per_token(config, elem_bytes)
+    mlp_per_tok, attn_per_tok = _estimate_layer_activation_bytes_per_token(
+        config, elem_bytes, fp8_saved_glu=fp8_saved_glu
+    )
     bytes_per_mlp = n_tokens * mlp_per_tok
     bytes_per_attn = n_tokens * attn_per_tok
     bytes_per_full = bytes_per_mlp + bytes_per_attn
@@ -939,14 +978,19 @@ def _text_model_forward(self, *args, **kwargs):
         if isinstance(inputs_embeds, torch.Tensor)
         else self.embed_tokens.weight.element_size()
     )
-    k_full, k_attn_only = resolve_sac_layer_counts(
-        self.config,
-        num_layers=len(layers),
-        n_tokens=ref_tensor.shape[0] * ref_tensor.shape[1],
-        elem_bytes=elem_bytes,
-        total_bytes=torch.cuda.get_device_properties(ref_tensor.device).total_memory,
-        live_bytes=live_bytes,
-    )
+    budget = {
+        "num_layers": len(layers),
+        "n_tokens": ref_tensor.shape[0] * ref_tensor.shape[1],
+        "elem_bytes": elem_bytes,
+        "total_bytes": torch.cuda.get_device_properties(ref_tensor.device).total_memory,
+        "live_bytes": live_bytes,
+    }
+    k_full, k_attn_only = resolve_sac_layer_counts(self.config, **budget)
+    # Only a step that would otherwise checkpoint layers trades the GLU's BF16 inputs for MXFP8 copies.
+    act_dtype = inputs_embeds.dtype if isinstance(inputs_embeds, torch.Tensor) else self.embed_tokens.weight.dtype
+    fp8_saved_glu = k_full < len(layers) and _supports_fp8_saved_glu(layers, act_dtype)
+    if fp8_saved_glu:
+        k_full, k_attn_only = resolve_sac_layer_counts(self.config, **budget, fp8_saved_glu=True)
     if not all(_uses_non_reentrant_checkpoint(layer) for layer in layers):
         k_attn_only = 0
     k_total = k_full + k_attn_only
@@ -960,10 +1004,14 @@ def _text_model_forward(self, *args, **kwargs):
     for layer in attn_only_layers:
         layer.gradient_checkpointing = False
         setattr(layer, ATTN_ONLY_CKPT_ATTR, True)
+    # A fully checkpointed layer frees its saved tensors at once, so only the layers that keep theirs quantize.
+    fp8_glu_layers = layers[len(layers) - k_total :] if fp8_saved_glu else []
+    for layer in fp8_glu_layers:
+        setattr(layer.mlp, FP8_SAVED_GLU_ATTR, True)
     try:
         if graph_mode == "skip":
             return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
-        if k_full == len(layers):
+        if k_full == len(layers) and not fp8_saved_glu:
             mlp_bytes, attn_bytes = _estimate_layer_activation_bytes_per_token(self.config, elem_bytes)
             est_act_bytes = len(layers) * ref_tensor.shape[0] * ref_tensor.shape[1] * (mlp_bytes + attn_bytes)
             graphed_out = runner.try_forward(
@@ -988,6 +1036,8 @@ def _text_model_forward(self, *args, **kwargs):
         for layer in attn_only_layers:
             layer.gradient_checkpointing = True
             setattr(layer, ATTN_ONLY_CKPT_ATTR, False)
+        for layer in fp8_glu_layers:
+            setattr(layer.mlp, FP8_SAVED_GLU_ATTR, False)
 
 
 def _warm_muse_glimmer_norms(model: nn.Module) -> None:
