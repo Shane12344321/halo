@@ -9,8 +9,10 @@ import torch.nn.functional as F
 from halo.kernels.fused_glu_fp8 import (
     FP8_SAVED_BYTES_PER_ELEMENT,
     dequantize_glu_input_eager,
+    launch_silu_mul_fp8_forward,
     quantize_glu_input_eager,
     silu_mul_fp8_saved,
+    silu_mul_fp8_saved_eager,
     supports_fp8_saved_glu,
 )
 from tests.common.repo import probe_findings
@@ -112,10 +114,22 @@ print({_INTERPRETED_MARKER!r} + "|".join(interpreted_fp8_glu_findings()))
 
 
 def test_the_kernels_match_fused_glu_and_the_torch_form_under_the_interpreter():
-    """In a fresh process: the forward kernel's output bit for bit with fused_glu's SiLU kernel, its codes and scales
-    with the torch quantizer, its backward bit for bit with fused_glu's backward at the decoded inputs, ragged row
-    counts and a partial last program, and one launch key for every row count."""
+    """In a fresh process: the forward kernel's output bit for bit with fused_glu's SiLU kernel, its scales bit for
+    bit and its codes within one e4m3 step of the torch quantizer, its backward bit for bit with fused_glu's backward
+    at the decoded inputs, ragged row counts and a partial last program, and one launch key for every row count."""
     assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
+
+
+def test_the_compiled_kernels_quantize_as_the_torch_form_on_cuda():
+    """The compiled conversion rounds to nearest even, so on a GPU the codes match torch's bit for bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("compiled kernel parity needs CUDA")
+    gate, up = (t.cuda() for t in _inputs(7, rows=130, width=544))
+    out, *saved = launch_silu_mul_fp8_forward(gate, up)
+    reference = silu_mul_fp8_saved_eager(gate.cpu(), up.cpu())
+    assert torch.equal(out.cpu(), reference[0])
+    for got, expected in zip(saved, reference[1:], strict=True):
+        assert torch.equal(got.cpu().view(torch.uint8), expected.view(torch.uint8))
 
 
 if __name__ == "__main__":

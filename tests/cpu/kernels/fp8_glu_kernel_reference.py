@@ -24,6 +24,15 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor.view(torch.int16)
 
 
+def _codes_more_than_one_step_apart(codes: torch.Tensor, reference: torch.Tensor) -> int:
+    """Codes off torch's by more than one e4m3 step, or in sign. The interpreter's fp32-to-e4m3 conversion need not
+    round to nearest even as the compiled kernel and torch do, so an adjacent code is its rounding; a wrong scale,
+    block or column moves codes further."""
+    bits, ref_bits = _bits(codes).to(torch.int16), _bits(reference).to(torch.int16)
+    same_sign = (bits & 0x80) == (ref_bits & 0x80)
+    return int((~same_sign | ((bits & 0x7F) - (ref_bits & 0x7F)).abs().gt(1)).sum())
+
+
 def interpreted_fp8_glu_findings() -> list[str]:
     """Empty when every case matches bit for bit and every forward launch keys alike whatever its row count."""
     findings = []
@@ -37,8 +46,11 @@ def interpreted_fp8_glu_findings() -> list[str]:
                 findings.append(f"{rows}x{width}: forward output differs from fused_glu's")
             for name, (codes, scales), source in (("gate", (gate_q, gate_s), gate), ("up", (up_q, up_s), up)):
                 ref_codes, ref_scales = fused_glu_fp8.quantize_glu_input_eager(source)
-                if not torch.equal(_bits(codes), _bits(ref_codes)) or not torch.equal(scales, ref_scales):
-                    findings.append(f"{rows}x{width}: {name} codes or scales differ from the torch quantizer")
+                if not torch.equal(scales, ref_scales):
+                    findings.append(f"{rows}x{width}: {name} scales differ from the torch quantizer")
+                far = _codes_more_than_one_step_apart(codes, ref_codes)
+                if far:
+                    findings.append(f"{rows}x{width}: {name} has {far} codes more than one e4m3 step from torch's")
             dgate, dup = fused_glu_fp8.launch_silu_mul_fp8_backward(
                 gate_q, gate_s, up_q, up_s, grad_out, torch.bfloat16
             )
