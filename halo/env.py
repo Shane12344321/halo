@@ -123,6 +123,11 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def mxfp8_frozen_base_enabled() -> bool:
+    """Whether MXFP8 frozen-base GEMM acceleration is enabled on single-GPU Blackwell LoRA runs."""
+    return env_flag("HALO_MXFP8_FROZEN_BASE", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

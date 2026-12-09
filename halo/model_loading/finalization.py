@@ -136,5 +136,13 @@ def finalize_loaded_model(
     apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
+    if weights_dir is not None:
+        model._halo_weights_dir = weights_dir
+        inner = getattr(model, "model", None)
+        if inner is not None:
+            inner._halo_weights_dir = weights_dir
+            lang = getattr(inner, "language_model", None)
+            if lang is not None:
+                lang._halo_weights_dir = weights_dir
     warm_registered_kernels(model)
     warm_fla_l2norm(model)

@@ -5,6 +5,7 @@ attention output sigmoid gating, each warmed at model load so no kernel compiles
 from __future__ import annotations
 
 import functools
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -22,6 +23,18 @@ from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
+from halo.kernels.mxfp8_frozen_linear import (
+    MXFP8_ATTN_PROJECTIONS,
+    MXFP8_MLP_PROJECTIONS,
+    Mxfp8FrozenLinear,
+    apply_mxfp8_projection_set,
+    build_safetensors_weight_map,
+    has_active_peft_lora,
+    is_mxfp8_frozen_base_enabled,
+    quantize_mxfp8_blocked,
+    supports_mxfp8_device,
+    warm_mxfp8_frozen_linear,
+)
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
 from halo.models.cuda_graph_backbone import clear_backbone_graph_runner, get_backbone_graph_runner
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -34,6 +47,9 @@ from halo.models.row_chunked_loss import (
     supports_row_chunking,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # The forwards transformers ships, before apply_muse_glimmer_patches replaces them.
 UPSTREAM_FOR_CONDITIONAL_GENERATION_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
@@ -470,9 +486,21 @@ def _conditional_generation_forward(
     )
 
 
+def _has_quantized_mxfp8_forward(module: nn.Module) -> bool:
+    base = getattr(module, "base_layer", module)
+    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward and not base.is_materialized
+
+
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    gate = fused_lora_linear(self.gate_proj, x)
-    up = fused_lora_linear(self.up_proj, x)
+    x_mxfp8 = None
+    if (
+        x.dtype == torch.bfloat16
+        and _has_quantized_mxfp8_forward(self.gate_proj)
+        and _has_quantized_mxfp8_forward(self.up_proj)
+    ):
+        x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, x.shape[-1]))
+    gate = fused_lora_linear(self.gate_proj, x, x_mxfp8=x_mxfp8)
+    up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
     glu = getattr(self, "_halo_glu_combine", None)
     if glu is None:
         glu = resolve_fused_glu_mul(self.act_fn)
@@ -512,9 +540,17 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
+    x_mxfp8 = None
+    if (
+        hidden_states.dtype == torch.bfloat16
+        and _has_quantized_mxfp8_forward(self.q_proj)
+        and _has_quantized_mxfp8_forward(self.gate_proj)
+    ):
+        x_mxfp8 = quantize_mxfp8_blocked(hidden_states.reshape(-1, hidden_states.shape[-1]))
+
     value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
     if _is_fusable_weightless_qk_norm(self.qk_norm):
-        q_raw = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+        q_raw = fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape)
         k_raw = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         q_out, k_out = fused_qk_norm_rope(q_raw, k_raw, cos, sin, self.qk_norm.eps, self.qk_scale_factor)
@@ -522,7 +558,9 @@ def _attention_forward(
         query_states = q_out.transpose(1, 2)
         key_states = k_out.transpose(1, 2)
     else:
-        query_states = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states = (
+            fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape).transpose(1, 2)
+        )
         key_states = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape).transpose(1, 2)
         query_states = self.qk_norm(query_states) * self.qk_scale_factor
         key_states = self.qk_norm(key_states)
@@ -547,7 +585,7 @@ def _attention_forward(
     )
 
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = fused_sigmoid_mul(attn_output, fused_lora_linear(self.gate_proj, hidden_states))
+    attn_output = fused_sigmoid_mul(attn_output, fused_lora_linear(self.gate_proj, hidden_states, x_mxfp8=x_mxfp8))
     attn_output = fused_lora_linear(self.o_proj, attn_output)
     return attn_output, attn_weights
 
@@ -567,11 +605,95 @@ def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
 def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
     """Underlying local weight tensor of a plain or PEFT-wrapped linear, safe under TP DTensor."""
     base = getattr(module, "base_layer", module)
+    if isinstance(base, Mxfp8FrozenLinear):
+        return None
     weight = getattr(base, "weight", None)
     if weight is None:
         return None
     local = getattr(weight, "_local_tensor", None)
     return local if isinstance(local, torch.Tensor) else weight
+
+
+def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
+    """Convert frozen BF16 MLP and large attention (``q_proj``, ``gate_proj``, ``o_proj``; excluding ``k_proj`` and
+    ``v_proj``) base weights to MXFP8 on single-GPU Blackwell, preserving RNG state via ``fork_rng``."""
+    if not is_mxfp8_frozen_base_enabled():
+        if is_global_main_process():
+            logger.info("MXFP8 frozen-base GEMMs disabled via HALO_MXFP8_FROZEN_BASE=0.")
+        return 0
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        if is_global_main_process():
+            logger.info("Skipping MXFP8 frozen-base GEMMs: distributed world_size > 1.")
+        return 0
+    if any(hasattr(m, "_get_fsdp_state") for m in model.modules()):
+        if is_global_main_process():
+            logger.info("Skipping MXFP8 frozen-base GEMMs: FSDP-wrapped model.")
+        return 0
+    if not has_active_peft_lora(model):
+        if is_global_main_process():
+            logger.info("Skipping MXFP8 frozen-base GEMMs: no active trainable PEFT LoRA adapters.")
+        return 0
+
+    weights_dir = getattr(model, "_halo_weights_dir", None)
+    if weights_dir is None:
+        cfg_path = getattr(getattr(model, "config", None), "_name_or_path", None)
+        if isinstance(cfg_path, str):
+            weights_dir = cfg_path
+    weight_map = build_safetensors_weight_map(weights_dir)
+
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+    converted_fwd = 0
+    converted_dgrad = 0
+    skipped_device = False
+    with torch.random.fork_rng(devices=devices):
+        for mod_name, module in model.named_modules():
+            if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
+                w = _local_linear_weight(module.gate_proj)
+                if w is None:
+                    continue
+                if not supports_mxfp8_device(w.device):
+                    skipped_device = True
+                    continue
+                fwd_n, dgrad_n = apply_mxfp8_projection_set(
+                    module,
+                    MXFP8_MLP_PROJECTIONS,
+                    mod_name=mod_name,
+                    weight_map=weight_map,
+                    quantize_forward=True,
+                )
+                converted_fwd += fwd_n
+                converted_dgrad += dgrad_n
+            elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
+                wq = _local_linear_weight(module.q_proj)
+                if wq is None:
+                    continue
+                if not supports_mxfp8_device(wq.device):
+                    skipped_device = True
+                    continue
+                # Keep k_proj and v_proj in BF16 (256 outputs, <1% of linear FLOPs, cleaner attention numerics).
+                fwd_n, dgrad_n = apply_mxfp8_projection_set(
+                    module,
+                    MXFP8_ATTN_PROJECTIONS,
+                    mod_name=mod_name,
+                    weight_map=weight_map,
+                    quantize_forward=True,
+                )
+                converted_fwd += fwd_n
+                converted_dgrad += dgrad_n
+
+    total = converted_fwd + converted_dgrad
+    if total > 0:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if is_global_main_process():
+            logger.info(
+                "Prepared MXFP8 frozen-base linears: %d fwd+dgrad (lossless-backed), %d dgrad-only.",
+                converted_fwd,
+                converted_dgrad,
+            )
+    elif skipped_device and is_global_main_process():
+        logger.info("Skipping MXFP8 frozen-base GEMMs: device is not Blackwell CUDA (SM >= 10.0).")
+    return total
 
 
 def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
@@ -626,6 +748,10 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
                     eps=module.qk_norm.eps,
                     qk_scale=module.qk_scale_factor,
                 )
+
+    for _dtype, device in seen_sigmoid:
+        if _dtype == torch.bfloat16 and supports_mxfp8_device(device):
+            warm_mxfp8_frozen_linear(device, torch.bfloat16)
 
 
 def _is_fusable_centered_norm(module: nn.Module) -> bool:
@@ -792,11 +918,14 @@ def _text_model_forward(self, *args, **kwargs):
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
     layers = list(self.layers[: self.config.num_hidden_layers])
-    if (
-        not layers
-        or not all(getattr(layer, "gradient_checkpointing", False) for layer in layers)
-        or any(hasattr(layer, "_get_fsdp_state") for layer in layers)
-    ):
+    if not layers or any(hasattr(layer, "_get_fsdp_state") for layer in layers):
+        return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+
+    if not getattr(self, "_halo_mxfp8_prepared", False):
+        self._halo_mxfp8_prepared = True
+        _prepare_muse_glimmer_mxfp8_frozen_linears(self)
+
+    if not all(getattr(layer, "gradient_checkpointing", False) for layer in layers):
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
     graph_mode = getattr(self, _ROW_CHUNK_GRAPH_MODE_ATTR, None)
