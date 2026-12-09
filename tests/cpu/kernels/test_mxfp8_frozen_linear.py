@@ -9,6 +9,8 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from peft import LoraConfig, get_peft_model
+from peft.utils import get_peft_model_state_dict
 from safetensors.torch import save_file
 
 import halo.kernels.mxfp8_frozen_linear as mxfp8_mod
@@ -436,6 +438,43 @@ def test_has_active_peft_lora_gates_frozen_non_lora_models() -> None:
     for p in lora_model.parameters():
         p.requires_grad_(False)
     assert has_active_peft_lora(lora_model) is False
+
+
+def test_real_peft_adapter_save_skips_disk_backed_base_at_any_nesting_depth(tmp_path, monkeypatch) -> None:
+    torch.manual_seed(6)
+    root = nn.Module()
+    node = root
+    for _ in range(24):  # deeper than any fixed frame budget the state_dict recursion could fit in
+        node.inner = nn.Module()
+        node = node.inner
+    node.proj = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
+    ref_w = node.proj.weight.detach().clone()
+    model = get_peft_model(root, LoraConfig(r=8, lora_alpha=16, target_modules=["proj"]))
+    lora_layer = model.get_submodule("base_model.model" + ".inner" * 24 + ".proj")
+    shard = tmp_path / "model.safetensors"
+    save_file({"proj.weight": ref_w}, str(shard))
+    ref = SafetensorsWeightRef(path=str(shard), key="proj.weight")
+    parent = model.get_submodule("base_model.model" + ".inner" * 24)
+
+    opens = 0
+    real_safe_open = mxfp8_mod.safe_open
+
+    def counting_safe_open(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_safe_open(*args, **kwargs)
+
+    monkeypatch.setattr(mxfp8_mod, "safe_open", counting_safe_open)
+    assert apply_mxfp8_frozen_linear(parent, "proj", quantize_forward=True, min_dim=64, weight_ref=ref) is True
+    assert isinstance(lora_layer.base_layer, Mxfp8FrozenLinear) and lora_layer.base_layer.quantize_forward
+    assert opens == 1  # the shard is verified once per conversion
+
+    opens = 0
+    adapter_sd = get_peft_model_state_dict(model)
+    assert opens == 0
+    assert sorted(k.rsplit(".", 2)[-2] for k in adapter_sd) == ["lora_A", "lora_B"]
+    with pytest.raises(RuntimeError, match="restore_mxfp8_frozen_linears"):
+        model.state_dict()
 
 
 def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:

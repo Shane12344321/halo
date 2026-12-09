@@ -15,7 +15,7 @@ from halo.models.cuda_graph_backbone import (
     _DecoderStack,
     _is_standard_sequential_positions,
     _is_standard_unpadded_mask,
-    _resolve_adapter_state,
+    _resolve_graph_state,
     clear_backbone_graph_runner,
     get_backbone_graph_runner,
 )
@@ -116,17 +116,54 @@ def test_adapter_state_detects_disable_merge_and_active_switch():
     peft_mod = get_peft_model(base, LoraConfig(r=2, lora_alpha=4, target_modules=["0"]))
     layer = peft_mod.base_model.model[0]
 
-    s_default = _resolve_adapter_state([layer])
-    assert s_default is not None and len(s_default) == 1
+    s_default, trainable = _resolve_graph_state([layer])
+    assert len(s_default) == 1 and len(trainable) == 2
 
     layer.enable_adapters(False)
-    assert _resolve_adapter_state([layer]) is None
+    assert _resolve_graph_state([layer]) is None
     layer.enable_adapters(True)
 
     layer.merge()
-    assert _resolve_adapter_state([layer]) is None
+    assert _resolve_graph_state([layer]) is None
     layer.unmerge()
-    assert _resolve_adapter_state([layer]) == s_default
+    assert _resolve_graph_state([layer])[0] == s_default
+
+
+def test_graph_state_matches_modules_and_parameters_walk():
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = nn.Linear(4, 4, bias=False)
+            self.inner.weight.requires_grad_(False)
+            self.active_adapters = ["x"]
+
+    shared = nn.Linear(4, 4, bias=False)
+    seq = nn.Sequential(nn.Linear(4, 4, bias=False), shared, shared, Stub())
+    seq.register_module("merged", nn.Identity())
+    model = get_peft_model(
+        nn.Sequential(nn.Linear(8, 8, bias=False), nn.ReLU(), nn.Linear(8, 8, bias=False)),
+        LoraConfig(r=2, lora_alpha=4, target_modules=["0", "2"]),
+    )
+    roots = (*model.base_model.model, seq[3])
+
+    def reference(modules):
+        state = []
+        for root in modules:
+            for mod in root.modules():
+                if getattr(mod, "disable_adapters", False) or getattr(mod, "merged", False):
+                    return None
+                active = getattr(mod, "active_adapters", None)
+                if active is not None:
+                    state.append((id(mod), tuple(active)))
+        params = tuple(p for mod in modules for p in mod.parameters() if p.requires_grad)
+        return tuple(state), params
+
+    assert _resolve_graph_state(roots) == reference(roots)
+    assert reference([seq]) is None and _resolve_graph_state([seq]) is None
+    seq._modules.pop("merged")
+    state, params = _resolve_graph_state([seq])
+    assert (state, params) == reference([seq])
+    assert len(params) == 2  # the twice-registered shared linear counts once; the stub's frozen weight never
 
 
 def test_runner_clears_graph_on_fallback_and_heterogeneous_rope_theta():
