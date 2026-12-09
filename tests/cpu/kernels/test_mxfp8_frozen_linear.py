@@ -18,13 +18,17 @@ from halo.kernels.mxfp8_frozen_linear import (
     E4M3_MAX,
     E8M0_BIAS,
     E8M0_NAN,
+    MXFP8_ATTN_PROJECTIONS,
+    MXFP8_MLP_PROJECTIONS,
     Mxfp8FrozenLinear,
     SafetensorsWeightRef,
     apply_mxfp8_frozen_linear,
+    apply_mxfp8_projection_set,
     build_safetensors_weight_map,
     dequantize_mxfp8_blocked,
     find_safetensors_weight_ref,
     from_blocked_scales,
+    has_active_peft_lora,
     is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
     quantize_mxfp8_blocked_eager,
@@ -83,7 +87,6 @@ def test_quantize_mxfp8_round_up_scales_strictly_bound_amax() -> None:
     exp = unblocked.to(torch.float32) - float(E8M0_BIAS)
     block_scale = torch.exp2(exp)
     amax = x.float().reshape(130, 4, 32).abs().amax(dim=-1)
-    # Non-tautological check: round-up scale satisfies scale*448 >= amax and (scale/2)*448 < amax.
     assert bool((block_scale * E4M3_MAX >= amax).all())
     nonzero = amax > 0
     assert bool(((block_scale[nonzero] * 0.5) * E4M3_MAX < amax[nonzero]).all())
@@ -179,13 +182,19 @@ def test_eval_and_peft_adapter_save_trigger_zero_disk_reads(tmp_path, monkeypatc
             assert y_eval.shape == (2, 8, 96) and torch.isfinite(y_eval).all()
     assert opens == 0
 
-    # 2. PEFT save_pretrained() / get_peft_model_state_dict calls model.state_dict() and keeps lora_* keys:
-    #    disk-backed .base_layer. weights must trigger ZERO safetensors reads (no 48 GiB host-RAM spike).
-    sd = parent.state_dict()
+    # 2. PEFT save_pretrained() / get_peft_model_state_dict triggers ZERO safetensors reads, while a bare
+    #    full state_dict() fails loudly until restore_mxfp8_frozen_linears() is called.
+    def get_peft_model_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+        return {k: v for k, v in model.state_dict().items() if "lora_" in k}
+
+    adapter_sd = get_peft_model_state_dict(parent)
     assert opens == 0
-    assert "proj.lora_A.default.weight" in sd
-    assert "proj.lora_B.default.weight" in sd
-    assert "proj.base_layer.weight" not in sd
+    assert "proj.lora_A.default.weight" in adapter_sd
+    assert "proj.lora_B.default.weight" in adapter_sd
+
+    with pytest.raises(RuntimeError, match="restore_mxfp8_frozen_linears"):
+        parent.state_dict()
+    assert opens == 0
 
     # 3. Explicit restore_mxfp8_frozen_linears() restores lossless BF16 for exact BF16 eval and full export.
     assert restore_mxfp8_frozen_linears(parent) == 1
@@ -239,9 +248,9 @@ def test_mismatched_safetensors_ref_is_rejected(tmp_path) -> None:
     torch.manual_seed(6)
     lin = nn.Linear(128, 96, bias=False, dtype=torch.bfloat16)
     lin.weight.requires_grad_(False)
-    # Wrong values
+    # Wrong interior value (catches partial-row checks)
     bad_w = lin.weight.detach().clone()
-    bad_w[0, 0] += 1.0
+    bad_w[17, 42] += 1.0
     shard = tmp_path / "bad_val.safetensors"
     save_file({"proj.weight": bad_w}, str(shard))
     with pytest.raises(ValueError, match="does not match"):
@@ -328,9 +337,16 @@ def test_unwrapped_peft_base_linear_triggers_zero_disk_reads_on_save(tmp_path, m
 
     monkeypatch.setattr(mxfp8_mod, "safe_open", counting_safe_open)
 
-    sd = peft_root.state_dict()
+    def get_peft_model_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+        return {k: v for k, v in model.state_dict().items() if "lora_" in k}
+
+    adapter_sd = get_peft_model_state_dict(peft_root)
     assert opens == 0
-    assert "base_model.model.gate_proj.weight" not in sd
+    assert "base_model.model.gate_proj.weight" not in adapter_sd
+
+    with pytest.raises(RuntimeError, match="restore_mxfp8_frozen_linears"):
+        peft_root.state_dict()
+    assert opens == 0
 
     assert restore_mxfp8_frozen_linears(peft_root) == 1
     assert opens == 1
@@ -372,28 +388,25 @@ def test_fused_mxfp8_lora_backward_matches_bf16_reference() -> None:
                 assert rel < 0.08, f"{name} rel error too high: {rel}"
 
 
-def test_tier_b_minus_kv_projection_selection(monkeypatch) -> None:
+def test_tier_b_minus_kv_projection_selection() -> None:
     torch.manual_seed(13)
     mlp = nn.Module()
     for attr in ("gate_proj", "up_proj", "down_proj"):
         setattr(mlp, attr, _StubLoraLinear(128, 128, rank=8))
     attn = nn.Module()
-    for attr in ("q_proj", "o_proj"):
+    # Give every attention projection the same 128x128 shape so k_proj/v_proj stay BF16 purely via
+    # MXFP8_ATTN_PROJECTIONS rather than min_dim filtering.
+    for attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
         setattr(attn, attr, _StubLoraLinear(128, 128, rank=8))
     attn.gate_proj = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
     attn.gate_proj.weight.requires_grad_(False)
-    for attr in ("k_proj", "v_proj"):
-        setattr(attn, attr, _StubLoraLinear(128, 64, rank=8))
 
-    monkeypatch.setattr(mxfp8_mod, "supports_mxfp8_device", lambda _dev: True)
-    for attr in ("gate_proj", "up_proj", "down_proj"):
-        assert apply_mxfp8_frozen_linear(mlp, attr, quantize_forward=True, min_dim=128) is True
-    for attr in ("q_proj", "gate_proj", "o_proj"):
-        assert apply_mxfp8_frozen_linear(attn, attr, quantize_forward=True, min_dim=128) is True
-    for attr in ("k_proj", "v_proj"):
-        assert apply_mxfp8_frozen_linear(attn, attr, quantize_forward=True, min_dim=128) is False
+    mlp_fwd, mlp_dgrad = apply_mxfp8_projection_set(mlp, MXFP8_MLP_PROJECTIONS, quantize_forward=True, min_dim=128)
+    attn_fwd, attn_dgrad = apply_mxfp8_projection_set(attn, MXFP8_ATTN_PROJECTIONS, quantize_forward=True, min_dim=128)
+    assert (mlp_fwd, mlp_dgrad) == (3, 0)
+    assert (attn_fwd, attn_dgrad) == (3, 0)
 
-    for attr in ("gate_proj", "up_proj", "down_proj"):
+    for attr in MXFP8_MLP_PROJECTIONS:
         base = getattr(mlp, attr).base_layer
         assert isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward is True
     assert isinstance(attn.q_proj.base_layer, Mxfp8FrozenLinear) and attn.q_proj.base_layer.quantize_forward is True
@@ -401,6 +414,28 @@ def test_tier_b_minus_kv_projection_selection(monkeypatch) -> None:
     assert isinstance(attn.gate_proj, Mxfp8FrozenLinear) and attn.gate_proj.quantize_forward is True
     assert type(attn.k_proj.base_layer) is nn.Linear
     assert type(attn.v_proj.base_layer) is nn.Linear
+
+
+def test_has_active_peft_lora_gates_frozen_non_lora_models() -> None:
+    ref_model = nn.Sequential(nn.Linear(128, 128, bias=False, dtype=torch.bfloat16))
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+    assert has_active_peft_lora(ref_model) is False
+
+    lora_model = _StubLoraLinear(128, 128, rank=8)
+    assert has_active_peft_lora(lora_model) is True
+
+    lora_model.disable_adapters = True
+    assert has_active_peft_lora(lora_model) is False
+    lora_model.disable_adapters = False
+
+    lora_model.merged = True
+    assert has_active_peft_lora(lora_model) is False
+    lora_model.merged = False
+
+    for p in lora_model.parameters():
+        p.requires_grad_(False)
+    assert has_active_peft_lora(lora_model) is False
 
 
 def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:

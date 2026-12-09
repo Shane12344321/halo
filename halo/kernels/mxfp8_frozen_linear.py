@@ -6,6 +6,7 @@ adapter merge, and eval while keeping LoRA adapters, norms, attention, and loss 
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import logging
 import os
@@ -27,6 +28,8 @@ E4M3_MAX = 448.0
 MXFP8_BLOCK_SIZE = 32
 E8M0_BIAS = 127
 E8M0_NAN = 255
+MXFP8_MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+MXFP8_ATTN_PROJECTIONS = ("q_proj", "gate_proj", "o_proj")
 _MIN_MXFP8_DIM = 1024
 _MAX_CPU_BACKUP_BYTES = 64 * (1 << 20)
 _AMAX_RATIO_FLOOR = 1.17549435e-38  # 2^-126, smallest normal fp32
@@ -308,26 +311,51 @@ class _Mxfp8FrozenLinearFn(torch.autograd.Function):
 
 
 def _verify_safetensors_weight_ref(ref: SafetensorsWeightRef, w: torch.Tensor) -> bool:
-    """Confirm ``ref`` exists on disk with matching shape, dtype, and spot-checked boundary/midpoint rows."""
+    """Confirm ``ref`` exists on disk and matches the in-memory weight in shape, dtype, and exact values."""
     if not os.path.isfile(ref.path):
         return False
     try:
         with safe_open(ref.path, framework="pt", device="cpu") as fh:
-            sl = fh.get_slice(ref.key)
-            if tuple(sl.get_shape()) != tuple(w.shape):
+            disk_w = fh.get_tensor(ref.key)
+            if disk_w.shape != w.shape or disk_w.dtype != w.dtype:
                 return False
-            first = sl[0, :]
-            if first.dtype != w.dtype or not torch.equal(first, w[0, :].detach().cpu()):
-                return False
-            if w.shape[0] > 2:
-                mid = w.shape[0] // 2
-                if not torch.equal(sl[mid, :], w[mid, :].detach().cpu()):
-                    return False
-            if w.shape[0] > 1 and not torch.equal(sl[-1, :], w[-1, :].detach().cpu()):
+            if not torch.equal(disk_w, w.detach().cpu()):
                 return False
     except (OSError, KeyError, RuntimeError, ValueError):
         return False
     return True
+
+
+def _in_peft_adapter_save() -> bool:
+    """True when ``state_dict()`` was entered from PEFT's adapter-only save (``get_peft_model_state_dict``)."""
+    frame = inspect.currentframe()
+    try:
+        for _ in range(16):
+            if frame is None:
+                return False
+            if frame.f_code.co_name == "get_peft_model_state_dict":
+                return True
+            frame = frame.f_back
+        return False
+    finally:
+        del frame
+
+
+def has_active_peft_lora(model: nn.Module) -> bool:
+    """True when ``model`` carries at least one active, unmerged PEFT LoRA adapter with trainable parameters."""
+    for module in model.modules():
+        if getattr(module, "base_layer", None) is None:
+            continue
+        if getattr(module, "disable_adapters", False) or getattr(module, "merged", False):
+            continue
+        active = getattr(module, "active_adapters", None)
+        lora_a = getattr(module, "lora_A", None)
+        if not active or lora_a is None:
+            continue
+        for adapter in active:
+            if adapter in lora_a and any(p.requires_grad for p in lora_a[adapter].parameters()):
+                return True
+    return False
 
 
 class Mxfp8FrozenLinear(nn.Module):
@@ -513,11 +541,13 @@ class Mxfp8FrozenLinear(nn.Module):
             destination[prefix + "weight"] = w if keep_vars else w.detach()
             return
         if (".base_layer." in prefix or prefix.startswith("base_model.")) and self._weight_ref is not None:
-            # PEFT save_pretrained calls model.state_dict() and discards non-lora_* keys (both .base_layer.* and
-            # unwrapped base_model.* linears like self_attn.gate_proj); skipping disk-backed frozen base weights
-            # avoids opening safetensors shards or spiking host RAM. Call restore_mxfp8_frozen_linears(model) before
-            # a full-model state_dict export.
-            return
+            if _in_peft_adapter_save():
+                # PEFT adapter-only save discards frozen base weights; skip disk reads to avoid host-RAM spikes.
+                return
+            raise RuntimeError(
+                f"Mxfp8FrozenLinear at {prefix}weight holds disk-backed weights under a PEFT model; call "
+                "restore_mxfp8_frozen_linears(model) before exporting a full state_dict()."
+            )
         destination[prefix + "weight"] = self.load_lossless_weight(device="cpu", dtype=self.orig_dtype)
 
     def _load_from_state_dict(
@@ -644,6 +674,32 @@ def apply_mxfp8_frozen_linear(
         ),
     )
     return True
+
+
+def apply_mxfp8_projection_set(
+    parent: nn.Module,
+    attrs: tuple[str, ...],
+    *,
+    mod_name: str = "",
+    weight_map: dict[str, SafetensorsWeightRef] | None = None,
+    quantize_forward: bool = True,
+    min_dim: int = _MIN_MXFP8_DIM,
+) -> tuple[int, int]:
+    """Convert the named projection attributes on ``parent`` and return ``(converted_fwd, converted_dgrad)``."""
+    converted_fwd = 0
+    converted_dgrad = 0
+    wmap = weight_map or {}
+    for attr in attrs:
+        full_name = f"{mod_name}.{attr}" if mod_name else attr
+        ref = find_safetensors_weight_ref(wmap, full_name)
+        if apply_mxfp8_frozen_linear(parent, attr, quantize_forward=quantize_forward, min_dim=min_dim, weight_ref=ref):
+            child = getattr(parent, attr)
+            base = getattr(child, "base_layer", child)
+            if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
+                converted_fwd += 1
+            else:
+                converted_dgrad += 1
+    return converted_fwd, converted_dgrad
 
 
 def restore_mxfp8_frozen_linears(model: nn.Module) -> int:

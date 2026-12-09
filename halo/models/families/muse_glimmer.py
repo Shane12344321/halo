@@ -24,10 +24,12 @@ from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
 from halo.kernels.mxfp8_frozen_linear import (
+    MXFP8_ATTN_PROJECTIONS,
+    MXFP8_MLP_PROJECTIONS,
     Mxfp8FrozenLinear,
-    apply_mxfp8_frozen_linear,
+    apply_mxfp8_projection_set,
     build_safetensors_weight_map,
-    find_safetensors_weight_ref,
+    has_active_peft_lora,
     is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
     supports_mxfp8_device,
@@ -627,6 +629,10 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
         if is_global_main_process():
             logger.info("Skipping MXFP8 frozen-base GEMMs: FSDP-wrapped model.")
         return 0
+    if not has_active_peft_lora(model):
+        if is_global_main_process():
+            logger.info("Skipping MXFP8 frozen-base GEMMs: no active trainable PEFT LoRA adapters.")
+        return 0
 
     weights_dir = getattr(model, "_halo_weights_dir", None)
     if weights_dir is None:
@@ -648,15 +654,15 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                 if not supports_mxfp8_device(w.device):
                     skipped_device = True
                     continue
-                for attr in ("gate_proj", "up_proj", "down_proj"):
-                    full_name = f"{mod_name}.{attr}" if mod_name else attr
-                    ref = find_safetensors_weight_ref(weight_map, full_name)
-                    if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True, weight_ref=ref):
-                        base = getattr(getattr(module, attr), "base_layer", getattr(module, attr))
-                        if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
-                            converted_fwd += 1
-                        else:
-                            converted_dgrad += 1
+                fwd_n, dgrad_n = apply_mxfp8_projection_set(
+                    module,
+                    MXFP8_MLP_PROJECTIONS,
+                    mod_name=mod_name,
+                    weight_map=weight_map,
+                    quantize_forward=True,
+                )
+                converted_fwd += fwd_n
+                converted_dgrad += dgrad_n
             elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
                 wq = _local_linear_weight(module.q_proj)
                 if wq is None:
@@ -665,15 +671,15 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                     skipped_device = True
                     continue
                 # Keep k_proj and v_proj in BF16 (256 outputs, <1% of linear FLOPs, cleaner attention numerics).
-                for attr in ("q_proj", "gate_proj", "o_proj"):
-                    full_name = f"{mod_name}.{attr}" if mod_name else attr
-                    ref = find_safetensors_weight_ref(weight_map, full_name)
-                    if apply_mxfp8_frozen_linear(module, attr, quantize_forward=True, weight_ref=ref):
-                        base = getattr(getattr(module, attr), "base_layer", getattr(module, attr))
-                        if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:
-                            converted_fwd += 1
-                        else:
-                            converted_dgrad += 1
+                fwd_n, dgrad_n = apply_mxfp8_projection_set(
+                    module,
+                    MXFP8_ATTN_PROJECTIONS,
+                    mod_name=mod_name,
+                    weight_map=weight_map,
+                    quantize_forward=True,
+                )
+                converted_fwd += fwd_n
+                converted_dgrad += dgrad_n
 
     total = converted_fwd + converted_dgrad
     if total > 0:
