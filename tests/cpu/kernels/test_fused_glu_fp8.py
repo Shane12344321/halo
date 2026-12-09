@@ -115,7 +115,7 @@ print({_INTERPRETED_MARKER!r} + "|".join(interpreted_fp8_glu_findings()))
 
 def test_the_kernels_match_fused_glu_and_the_torch_form_under_the_interpreter():
     """In a fresh process: the forward kernel's output bit for bit with fused_glu's SiLU kernel, its scales bit for
-    bit and its codes within one e4m3 step of the torch quantizer, its backward bit for bit with fused_glu's backward
+    bit with the torch quantizer and its codes with the interpreter's own e4m3 conversion, its backward bit for bit with fused_glu's backward
     at the decoded inputs, ragged row counts and a partial last program, and one launch key for every row count."""
     assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
 

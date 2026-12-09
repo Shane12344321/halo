@@ -24,18 +24,29 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor.view(torch.int16)
 
 
-def _codes_more_than_one_step_apart(codes: torch.Tensor, reference: torch.Tensor) -> int:
-    """Codes off torch's by more than one e4m3 step, or in sign. The interpreter's fp32-to-e4m3 conversion need not
-    round to nearest even as the compiled kernel and torch do, so an adjacent code is its rounding; a wrong scale,
-    block or column moves codes further."""
-    bits, ref_bits = _bits(codes).to(torch.int16), _bits(reference).to(torch.int16)
-    same_sign = (bits & 0x80) == (ref_bits & 0x80)
-    return int((~same_sign | ((bits & 0x7F) - (ref_bits & 0x7F)).abs().gt(1)).sum())
+def _interpreted_codes(source: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """The e4m3 codes the interpreter writes for ``source`` under ``scales``. Its fp32-to-e4m3 conversion rounds up on
+    the guard bit alone and ORs a rounding carry into the exponent instead of adding it, so a mantissa of 111 that
+    rounds up drops to 1.0 of its binade; compiled Triton and torch round to nearest even. Written out here as the
+    dequant reference writes out the interpreter's truncating bf16 store."""
+    inverse = torch.exp2(127 - scales.float()).repeat_interleave(32, dim=1)
+    bits = (source.float() * inverse).clamp(-448.0, 448.0).view(torch.int32)
+    sign, exponent, mantissa = (bits >> 31) & 1, (bits >> 23) & 0xFF, bits & 0x7FFFFF
+    exponent_out = (exponent - 127 + 7).clamp(0, 15)
+    mantissa_out = ((mantissa >> 20) & 7) + ((mantissa >> 19) & 1)
+    underflow = (exponent_out == 0) & (exponent != 0)
+    shift = ((1 - 7) - (exponent - 127)).clamp(min=0)
+    # numpy shifts by a negative count to 0, which drops the implicit 1 below e4m3's smallest subnormal.
+    implicit = torch.where(shift <= 3, 1 << (3 - shift).clamp(min=0), 0)
+    mantissa_out = torch.where(underflow, (mantissa_out >> shift) | implicit, mantissa_out)
+    codes = (sign << 7) | (exponent_out << 3) | mantissa_out
+    return codes.to(torch.uint8).view(torch.float8_e4m3fn)
 
 
 def interpreted_fp8_glu_findings() -> list[str]:
     """Empty when every case matches bit for bit and every forward launch keys alike whatever its row count."""
     findings = []
+    rounding_seen = False
     silu = GluCombine.silu()
     kernels = (fused_glu_fp8._silu_mul_fp8_fwd_kernel, fused_glu_fp8._silu_mul_fp8_bwd_kernel)
     with recorded_launch_keys(kernels) as launches:
@@ -48,9 +59,11 @@ def interpreted_fp8_glu_findings() -> list[str]:
                 ref_codes, ref_scales = fused_glu_fp8.quantize_glu_input_eager(source)
                 if not torch.equal(scales, ref_scales):
                     findings.append(f"{rows}x{width}: {name} scales differ from the torch quantizer")
-                far = _codes_more_than_one_step_apart(codes, ref_codes)
-                if far:
-                    findings.append(f"{rows}x{width}: {name} has {far} codes more than one e4m3 step from torch's")
+                interpreted = _interpreted_codes(source, ref_scales)
+                rounding_seen |= not torch.equal(_bits(interpreted), _bits(ref_codes))
+                differing = int((_bits(codes) != _bits(interpreted)).sum())
+                if differing:
+                    findings.append(f"{rows}x{width}: {name} has {differing} codes off the interpreter's conversion")
             dgate, dup = fused_glu_fp8.launch_silu_mul_fp8_backward(
                 gate_q, gate_s, up_q, up_s, grad_out, torch.bfloat16
             )
@@ -62,6 +75,8 @@ def interpreted_fp8_glu_findings() -> list[str]:
             fused_glu._glu_backward(decoded[0], decoded[1], grad_out, ref_dgate, ref_dup, silu)
             if not torch.equal(_bits(dgate), _bits(ref_dgate)) or not torch.equal(_bits(dup), _bits(ref_dup)):
                 findings.append(f"{rows}x{width}: backward differs from fused_glu's at the decoded inputs")
+    if not rounding_seen:
+        findings.append("control: the interpreter's conversion matched torch's everywhere, so it went untested")
     forward_keys = {}
     for name, names, key in launches:
         if name == kernels[0].__name__:
