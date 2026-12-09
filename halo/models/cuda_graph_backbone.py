@@ -98,25 +98,25 @@ def _resolve_graph_state(
     state: list[tuple[int, tuple[str, ...]]] = []
     trainable: list[nn.Parameter] = []
     for root in roots:
-        seen_modules: set[int] = set()
-        seen_params: set[int] = set()
-        pending = [root]
+        seen_modules: set[nn.Module] = set()
+        seen_params: set[nn.Parameter] = set()
+        pending: list[nn.Module | None] = [root]
         while pending:
             mod = pending.pop()
-            if id(mod) in seen_modules:
+            if mod is None or mod in seen_modules:
                 continue
-            seen_modules.add(id(mod))
+            seen_modules.add(mod)
             disabled, merged, active = _get_adapter_attrs(mod)
             if disabled or merged:
                 return None
             if active is not None:
                 state.append((id(mod), tuple(active)))
             for p in mod._parameters.values():
-                if p is not None and id(p) not in seen_params:
-                    seen_params.add(id(p))
+                if p is not None and p not in seen_params:
+                    seen_params.add(p)
                     if p.requires_grad:
                         trainable.append(p)
-            pending.extend(child for child in reversed(mod._modules.values()) if child is not None)
+            pending.extend(reversed(mod._modules.values()))
     return tuple(state), tuple(trainable)
 
 
