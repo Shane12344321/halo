@@ -128,6 +128,11 @@ def mxfp8_frozen_base_enabled() -> bool:
     return env_flag("HALO_MXFP8_FROZEN_BASE", True)
 
 
+def fp4_frozen_dgrad_enabled() -> bool:
+    """Whether the MLP's frozen-weight dgrad runs in MXFP4 (:mod:`halo.kernels.mxfp4_dgrad`); experimental."""
+    return env_flag("HALO_FP4_FROZEN_DGRAD", False)
+
+
 def cudnn_short_rows_enabled() -> bool:
     """Whether FA4's short causal rows run on cuDNN SDPA (:mod:`halo.models.attention.cudnn_short_rows`)."""
     return env_flag("HALO_CUDNN_SHORT_ROWS", True)
