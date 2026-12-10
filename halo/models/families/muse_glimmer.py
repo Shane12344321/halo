@@ -72,7 +72,7 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLay
 UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 
 _SAC_BUDGET_FRACTION = 0.88
-_LAYER_INDEX = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _SAC_MIN_RESERVE_BYTES = 6 * (1 << 30)
 ATTN_ONLY_CKPT_ATTR = "_halo_checkpoint_attn_only"
 FP8_SAVED_GLU_ATTR = "_halo_fp8_saved_glu"
