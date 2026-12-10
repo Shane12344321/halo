@@ -32,6 +32,7 @@ from halo.kernels.fused_glu_fp8 import (
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
+from halo.kernels.mxfp4_mm import is_mxfp4_codes
 from halo.kernels.mxfp8_frozen_linear import (
     MXFP8_ATTN_PROJECTIONS,
     MXFP8_MLP_PROJECTIONS,
