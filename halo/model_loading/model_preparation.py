@@ -19,6 +19,8 @@ from transformers.models.auto.modeling_auto import (
 
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
+from halo.env import cudnn_short_rows_enabled
+from halo.hardware import is_blackwell_gpu
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
@@ -29,6 +31,7 @@ from halo.models.attention.backend_setup import (
     patch_transformers_flash_varlen_int_seqlen,
     patch_transformers_packed_sequence_probe,
 )
+from halo.models.attention.cudnn_short_rows import install_fa4_short_rows_on_cudnn
 from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
@@ -225,6 +228,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         patch_transformers_flash_varlen_int_seqlen()
         if fa4_varlen_refusal(model_config):
             install_fa4_varlen_softcap_refusal()
+        # Else a causal row of up to 2,048 tokens runs on FA4, which cuDNN SDPA beats by about 1.7x there on Blackwell.
+        if cudnn_short_rows_enabled() and is_blackwell_gpu():
+            install_fa4_short_rows_on_cudnn()
     return resolve_flex_sliding_attn_implementation(model_config, attn_implementation)
 
 

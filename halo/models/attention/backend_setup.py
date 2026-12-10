@@ -16,6 +16,7 @@ from transformers.integrations.flex_attention import WrappedFlexAttention, flex_
 
 from halo.env import env_pinned
 from halo.hardware import is_hopper_gpu
+from halo.models.attention.cudnn_short_rows import warm_cudnn_short_rows
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
@@ -307,6 +308,10 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         # One image reaches the dense call and several the varlen one, each image alone.
         for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
             variants += _warm_rows(heads, heads, head_dim, causal=False)
+        # The short causal rows cuDNN takes, at each of its padded lengths; a softcap or a sink keeps a layer on FA4.
+        unrouted = sinks or deterministic
+        geometries = {(h, kv, d) for h, kv, d, softcap in windows if not softcap and not unrouted}
+        variants += warm_cudnn_short_rows(dense_fn, geometries, dtype=dtype, device=device)
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(

@@ -329,6 +329,12 @@ Measured on H200 (cuDNN 9.19), a 100-step run: ZAYA1-8B teacher distillation at 
 
 vLLM on B200: set `VLLM_ATTENTION_BACKEND=FLASH_ATTN` where FlashInfer JIT-fails on compute capability 10.0. See [Online GRPO](../training-methods/grpo/online.md#vllm-on-blackwell-b200).
 
+## Short causal rows on cuDNN
+
+On Blackwell, an FA4 load wraps FA4's dense entry point with `halo/models/attention/cudnn_short_rows.py`. A causal call with heads of at most 128 and rows of at most 2,048 tokens runs cuDNN SDPA instead. A window, a softcap, a sink, an lse request or a deterministic backward keeps the call on FA4, and so does the varlen entry point. cuDNN builds a plan for each new row length, 70 to 90 ms on a B200, so a routed row is padded at its end to 1,024 or 2,048 tokens and `warm_fa4_kernels` builds both plans at load. Under the causal mask no real token attends a padded one, so the padding changes no real row's output or gradient. transformers passes FA4 no window for a row no longer than the window, so a model whose window is 2,048 or more sends every layer of such a row here. `HALO_CUDNN_SHORT_ROWS=0` turns it off.
+
+On one B200 (cuDNN 9.19, batch 1, 32 query and 2 KV heads of 128, bf16, one run each), a causal forward and backward took 0.240 ms on FA4 against 0.128 on cuDNN at 777 tokens, 0.235 against 0.135 at 1,024 and 0.239 against 0.160 at 2,048. At 4,096 tokens the two took 0.504 and 0.482 ms, and at 16,384 6.64 and 6.88. At batch 8 and 1,024 tokens they tie. cuDNN takes a window only as an explicit mask, which ran 1.5 to 23 times slower than FA4's window from 2,048 to 32,768 tokens. Outputs of the two kernels agreed to 0.2% and gradients to 0.4% (relative norm).
+
 ## Masked matmul attention
 
 GLM-5 Next's DSA layers attend over a boolean `[B, 1, S, S]` mask holding about 1,900 keys per query, at most 2,051, which flash kernels refuse, so stock SDPA runs them on torch's mem-efficient kernel on Blackwell, a general one that scores every key of the row, and on cuDNN on Hopper, the one architecture where cuDNN takes this head width (mem-efficient there too under a cuDNN before 9.26, [Known issues](#known-issues)). By default on Blackwell, `apply_family_patches` replaces the `sdpa` slot of `modeling_glm5_next`'s own `AttentionInterface` instance, the local override transformers documents, with `masked_matmul_attention` (`halo/models/attention/masked_matmul.py`). The config still names `sdpa`, so the mask, selection, warm-up and layout code read what they always did, and a tree registry installed later wraps this instance.

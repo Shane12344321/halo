@@ -128,6 +128,11 @@ def mxfp8_frozen_base_enabled() -> bool:
     return env_flag("HALO_MXFP8_FROZEN_BASE", True)
 
 
+def cudnn_short_rows_enabled() -> bool:
+    """Whether FA4's short causal rows run on cuDNN SDPA (:mod:`halo.models.attention.cudnn_short_rows`)."""
+    return env_flag("HALO_CUDNN_SHORT_ROWS", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
