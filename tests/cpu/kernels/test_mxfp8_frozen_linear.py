@@ -477,18 +477,23 @@ def test_real_peft_adapter_save_skips_disk_backed_base_at_any_nesting_depth(tmp_
         model.state_dict()
 
 
-def test_quantize_mxfp8_triton_matches_eager_on_blackwell() -> None:
+@pytest.mark.parametrize("rows,k", [(130, 160), (300, 6656), (129, 19968)])
+def test_quantize_mxfp8_triton_matches_eager_on_blackwell(rows: int, k: int) -> None:
+    """The compiled kernel at its launch configuration, on ragged row tiles, a partial last scale atom
+    (``k_blocks % 4 != 0``) and the production widths, codes and scales bit for bit with the eager form."""
     if not torch.cuda.is_available() or not supports_mxfp8_device(torch.device("cuda")):
         pytest.skip("Triton MXFP8 parity requires Blackwell CUDA (SM >= 10.0)")
     torch.manual_seed(4)
-    x = (torch.randn(130, 160, device="cuda", dtype=torch.bfloat16) * 10.0).contiguous()
+    x = (torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 10.0).contiguous()
     x[0, :32] = 0.0
     x[1, 0] = float("inf")
     x[2, 33] = float("nan")
+    x[3, 64:96] *= 1e-30
+    x[4, -32:] *= 1e4
     q_triton, s_triton = quantize_mxfp8_blocked(x)
     q_eager, s_eager = quantize_mxfp8_blocked_eager(x)
     assert torch.equal(s_triton.view(torch.uint8), s_eager.view(torch.uint8))
-    finite_rows = torch.ones(130, dtype=torch.bool, device="cuda")
+    finite_rows = torch.ones(rows, dtype=torch.bool, device="cuda")
     finite_rows[1] = False
     finite_rows[2] = False
     assert torch.equal(q_triton[finite_rows].view(torch.uint8), q_eager[finite_rows].view(torch.uint8))
