@@ -6,43 +6,55 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from halo.kernels.mxfp8_frozen_linear import Mxfp8FrozenLinear, frozen_dgrad, frozen_fprop
 
-_SIGMOID_MUL_BLOCK = 1024
+# Elementwise kernels take their length as a count of VEC-element vectors: a length Triton knows divides by 16 lets
+# the bounds mask cover whole vectors, so masked loads and stores run 16 bytes wide instead of one element at a time.
+_ELEMENTWISE_VEC = 16
+_ELEMENTWISE_BLOCK = 2048
+_ELEMENTWISE_WARPS = 8
 
 
-@triton.jit(do_not_specialize=["n_elements"])
+def _elementwise_launch(n_elements: int) -> tuple[tuple[int], int, int]:
+    """``(grid, n_vectors, VEC)`` for an elementwise kernel over ``n_elements`` values: VEC is
+    :data:`_ELEMENTWISE_VEC` when it divides the length, else 1."""
+    vec = _ELEMENTWISE_VEC if n_elements % _ELEMENTWISE_VEC == 0 else 1
+    return (triton.cdiv(n_elements, _ELEMENTWISE_BLOCK),), n_elements // vec, vec
+
+
+@triton.jit(do_not_specialize=["n_vectors"])
 def _sigmoid_mul_fwd_kernel(
     x_ptr,
     gate_ptr,
     out_ptr,
-    n_elements,
+    n_vectors,
+    VEC: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
+    mask = offs < n_vectors.to(tl.int64) * VEC
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
     gate = tl.load(gate_ptr + offs, mask=mask).to(tl.float32)
     out = x * tl.sigmoid(gate)
     tl.store(out_ptr + offs, out, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_elements"])
+@triton.jit(do_not_specialize=["n_vectors"])
 def _sigmoid_mul_bwd_kernel(
     x_ptr,
     gate_ptr,
     dout_ptr,
     dx_ptr,
     dgate_ptr,
-    n_elements,
+    n_vectors,
+    VEC: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
+    mask = offs < n_vectors.to(tl.int64) * VEC
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
     gate = tl.load(gate_ptr + offs, mask=mask).to(tl.float32)
     dout = tl.load(dout_ptr + offs, mask=mask).to(tl.float32)
@@ -53,6 +65,48 @@ def _sigmoid_mul_bwd_kernel(
     tl.store(dgate_ptr + offs, dgate, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_vectors"])
+def _dropout_grad_add_kernel(
+    dx_ptr,
+    d_x_drop_ptr,
+    keep_ptr,
+    n_vectors,
+    scale,
+    VEC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_vectors.to(tl.int64) * VEC
+    keep = tl.load(keep_ptr + offs, mask=mask, other=0) != 0
+    d_x_drop = tl.load(d_x_drop_ptr + offs, mask=mask, other=0.0)
+    # Rounded to the gradient dtype before the add, as native_dropout_backward's output is.
+    d_drop = tl.where(keep, d_x_drop.to(tl.float32) * scale, 0.0).to(d_x_drop.dtype)
+    dx = tl.load(dx_ptr + offs, mask=mask, other=0.0)
+    tl.store(dx_ptr + offs, (dx.to(tl.float32) + d_drop.to(tl.float32)).to(dx.dtype), mask=mask)
+
+
+def _add_dropout_grad_(d_x: torch.Tensor, d_x_drop: torch.Tensor, keep: torch.Tensor, scale: float) -> None:
+    """``d_x += native_dropout_backward(d_x_drop, keep, scale)`` in place, in one pass on CUDA; all three are
+    contiguous and of one shape."""
+    if not d_x.is_cuda or d_x.dtype == torch.float64:
+        d_x.add_(torch.ops.aten.native_dropout_backward(d_x_drop, keep, scale))
+        return
+    n_elements = d_x.numel()
+    if n_elements == 0:
+        return
+    grid, n_vectors, vec = _elementwise_launch(n_elements)
+    _dropout_grad_add_kernel[grid](
+        d_x,
+        d_x_drop,
+        keep.view(torch.uint8),
+        n_vectors,
+        scale,
+        VEC=vec,
+        BLOCK=_ELEMENTWISE_BLOCK,
+        num_warps=_ELEMENTWISE_WARPS,
+    )
+
+
 class _FusedSigmoidMulFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -61,8 +115,10 @@ class _FusedSigmoidMulFn(torch.autograd.Function):
         out = torch.empty_like(x_c)
         n_elements = x_c.numel()
         if n_elements > 0:
-            grid = (triton.cdiv(n_elements, _SIGMOID_MUL_BLOCK),)
-            _sigmoid_mul_fwd_kernel[grid](x_c, gate_c, out, n_elements, BLOCK=_SIGMOID_MUL_BLOCK)
+            grid, n_vectors, vec = _elementwise_launch(n_elements)
+            _sigmoid_mul_fwd_kernel[grid](
+                x_c, gate_c, out, n_vectors, VEC=vec, BLOCK=_ELEMENTWISE_BLOCK, num_warps=_ELEMENTWISE_WARPS
+            )
         ctx.save_for_backward(x_c, gate_c)
         return out
 
@@ -74,8 +130,18 @@ class _FusedSigmoidMulFn(torch.autograd.Function):
         dgate = torch.empty_like(gate_c)
         n_elements = x_c.numel()
         if n_elements > 0:
-            grid = (triton.cdiv(n_elements, _SIGMOID_MUL_BLOCK),)
-            _sigmoid_mul_bwd_kernel[grid](x_c, gate_c, dout_c, dx, dgate, n_elements, BLOCK=_SIGMOID_MUL_BLOCK)
+            grid, n_vectors, vec = _elementwise_launch(n_elements)
+            _sigmoid_mul_bwd_kernel[grid](
+                x_c,
+                gate_c,
+                dout_c,
+                dx,
+                dgate,
+                n_vectors,
+                VEC=vec,
+                BLOCK=_ELEMENTWISE_BLOCK,
+                num_warps=_ELEMENTWISE_WARPS,
+            )
         return dx, dgate
 
 
@@ -87,38 +153,51 @@ def fused_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return x * torch.sigmoid(gate)
 
 
-def warm_fused_sigmoid_mul(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile the forward and backward ``fused_sigmoid_mul`` Triton kernels on a tiny tensor at load time."""
-    if device.type != "cuda":
+def warm_lora_linear_kernels(device: torch.device, dtype: torch.dtype) -> None:
+    """Compile this module's Triton kernels (``fused_sigmoid_mul`` forward and backward, the LoRA dropout-gradient
+    add) at load time, for a length a vector divides and one it does not."""
+    if device.type != "cuda" or dtype == torch.float64:
         return
-    x = torch.zeros((2, 64), device=device, dtype=dtype, requires_grad=True)
-    gate = torch.zeros((2, 64), device=device, dtype=dtype, requires_grad=True)
-    fused_sigmoid_mul(x, gate).sum().backward()
+    for numel in (_ELEMENTWISE_VEC * 8, _ELEMENTWISE_VEC + 1):
+        x = torch.zeros(numel, device=device, dtype=dtype, requires_grad=True)
+        gate = torch.zeros(numel, device=device, dtype=dtype, requires_grad=True)
+        fused_sigmoid_mul(x, gate).sum().backward()
+        keep = torch.ones(numel, device=device, dtype=torch.bool)
+        _add_dropout_grad_(torch.zeros(numel, device=device, dtype=dtype), x.detach(), keep, 1.0)
+
+
+def _lora_dropout(x_2d: torch.Tensor, p: float) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """``(x_drop, keep, scale)`` of training-mode dropout on ``x_2d``: the op, and so the random stream, that
+    ``F.dropout`` runs on CUDA, with the keep mask returned for the fused backward."""
+    x_drop, keep = torch.ops.aten.native_dropout(x_2d.contiguous(), p, True)
+    return x_drop, keep, 1.0 / (1.0 - p)
 
 
 class _FusedLoraLinearFn(torch.autograd.Function):
-    """Vanilla LoRA forward+backward with an external dropout tensor ``x_drop``: folds ``+ scaling * (a_out @ B.T)``
-    into ``out`` via in-place ``addmm_`` so no ``[BT, out_features]`` LoRA temporary or scaling/add kernels run."""
+    """Vanilla LoRA forward+backward with LoRA dropout of rate ``dropout_p``: folds ``+ scaling * (a_out @ B.T)``
+    into ``out`` via in-place ``addmm_`` so no ``[BT, out_features]`` LoRA temporary or scaling/add kernels run, and
+    adds the dropout branch's input gradient into ``d_x`` in one pass."""
 
     @staticmethod
     def forward(
         ctx,
         x: torch.Tensor,
-        x_drop: torch.Tensor,
         base_weight: torch.Tensor,
         lora_a: torch.Tensor,
         lora_b: torch.Tensor,
         scaling: float,
+        dropout_p: float,
     ) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
-        x_drop_2d = x_drop.reshape(-1, orig_shape[-1])
+        x_drop_2d, keep, ctx.dropout_scale = _lora_dropout(x_2d, dropout_p)
         a_out = torch.mm(x_drop_2d, lora_a.t())
         out = torch.mm(x_2d, base_weight.t())
         out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(
             x_2d if base_weight.requires_grad else None,
             x_drop_2d,
+            keep,
             a_out,
             base_weight,
             lora_a,
@@ -130,18 +209,22 @@ class _FusedLoraLinearFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, x_drop_2d, a_out, base_weight, lora_a, lora_b = ctx.saved_tensors
+        x_2d, x_drop_2d, keep, a_out, base_weight, lora_a, lora_b = ctx.saved_tensors
         scaling = ctx.scaling
         g_2d = grad_out.reshape(-1, base_weight.shape[0])
-        needs_x, needs_x_drop, needs_w, needs_a, needs_b, _ = ctx.needs_input_grad
+        needs_x, needs_w, needs_a, needs_b, _, _ = ctx.needs_input_grad
 
-        d_x = torch.mm(g_2d, base_weight).view(ctx.orig_shape) if needs_x else None
         d_w = torch.mm(g_2d.t(), x_2d) if needs_w else None
-        d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x_drop or needs_a) else None
-        d_x_drop = torch.mm(d_a_scaled, lora_a).view(ctx.orig_shape) if needs_x_drop else None
+        d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x or needs_a) else None
+        if needs_x:
+            d_x = torch.mm(g_2d, base_weight)
+            _add_dropout_grad_(d_x, torch.mm(d_a_scaled, lora_a), keep, ctx.dropout_scale)
+            d_x = d_x.view(ctx.orig_shape)
+        else:
+            d_x = None
         d_a = torch.mm(d_a_scaled.t(), x_drop_2d) if needs_a else None
         d_b = torch.mm(g_2d.t(), a_out * scaling) if needs_b else None
-        return d_x, d_x_drop, d_w, d_a, d_b, None
+        return d_x, d_w, d_a, d_b, None, None
 
 
 class _FusedLoraLinearNoDropFn(torch.autograd.Function):
@@ -187,14 +270,14 @@ class _FusedLoraLinearNoDropFn(torch.autograd.Function):
 
 
 class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
-    """Fused vanilla LoRA over :class:`Mxfp8FrozenLinear`: frozen base fprop (optional) and dgrad run in MXFP8 while
-    LoRA adapters and their gradients stay in BF16."""
+    """Fused vanilla LoRA over :class:`Mxfp8FrozenLinear` with LoRA dropout of rate ``dropout_p``: frozen base fprop
+    (optional) and dgrad run in MXFP8 while LoRA adapters and their gradients stay in BF16, and the dropout branch's
+    input gradient is added into the dgrad output in one pass."""
 
     @staticmethod
     def forward(
         ctx,
         x: torch.Tensor,
-        x_drop: torch.Tensor,
         x_q: torch.Tensor | None,
         x_scale: torch.Tensor | None,
         weight_bf16: torch.Tensor | None,
@@ -206,17 +289,18 @@ class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
         lora_b: torch.Tensor,
         scaling: float,
         out_features: int,
+        dropout_p: float,
     ) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
-        x_drop_2d = x_drop.reshape(-1, orig_shape[-1])
+        x_drop_2d, keep, ctx.dropout_scale = _lora_dropout(x_2d, dropout_p)
         a_out = torch.mm(x_drop_2d, lora_a.t())
         if weight_q is not None and weight_scale is not None:
             out = frozen_fprop(x_2d, x_q, x_scale, weight_q, weight_scale, x.dtype)
         else:
             out = torch.mm(x_2d, weight_bf16.t())
         out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
-        ctx.save_for_backward(x_drop_2d, a_out, weight_t_q, weight_t_scale, lora_a, lora_b)
+        ctx.save_for_backward(x_drop_2d, keep, a_out, weight_t_q, weight_t_scale, lora_a, lora_b)
         ctx.scaling = scaling
         ctx.orig_shape = orig_shape
         ctx.out_features = out_features
@@ -224,20 +308,23 @@ class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_drop_2d, a_out, weight_t_q, weight_t_scale, lora_a, lora_b = ctx.saved_tensors
+        x_drop_2d, keep, a_out, weight_t_q, weight_t_scale, lora_a, lora_b = ctx.saved_tensors
         scaling = ctx.scaling
         g_2d = grad_out.reshape(-1, ctx.out_features)
         needs_x = ctx.needs_input_grad[0]
-        needs_x_drop = ctx.needs_input_grad[1]
-        needs_a = ctx.needs_input_grad[9]
-        needs_b = ctx.needs_input_grad[10]
+        needs_a = ctx.needs_input_grad[8]
+        needs_b = ctx.needs_input_grad[9]
 
-        d_x = frozen_dgrad(g_2d, weight_t_q, weight_t_scale, grad_out.dtype).view(ctx.orig_shape) if needs_x else None
-        d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x_drop or needs_a) else None
-        d_x_drop = torch.mm(d_a_scaled, lora_a).view(ctx.orig_shape) if needs_x_drop else None
+        d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x or needs_a) else None
+        if needs_x:
+            d_x = frozen_dgrad(g_2d, weight_t_q, weight_t_scale, grad_out.dtype)
+            _add_dropout_grad_(d_x, torch.mm(d_a_scaled, lora_a), keep, ctx.dropout_scale)
+            d_x = d_x.view(ctx.orig_shape)
+        else:
+            d_x = None
         d_a = torch.mm(d_a_scaled.t(), x_drop_2d) if needs_a else None
         d_b = torch.mm(g_2d.t(), a_out * scaling) if needs_b else None
-        return d_x, d_x_drop, None, None, None, None, None, None, None, d_a, d_b, None, None
+        return d_x, None, None, None, None, None, None, None, d_a, d_b, None, None, None
 
 
 class _FusedMxfp8LoraLinearNoDropFn(torch.autograd.Function):
@@ -379,10 +466,8 @@ def fused_lora_linear(
         x_q, x_scale = x_mxfp8 if x_mxfp8 is not None else (None, None)
         w_bf16 = None if base.quantize_forward else base._parameters["weight"]
         if has_drop:
-            x_drop = F.dropout(x, p=dropout_mod.p, training=True)
             return _FusedMxfp8LoraLinearFn.apply(
                 x,
-                x_drop,
                 x_q,
                 x_scale,
                 w_bf16,
@@ -394,6 +479,7 @@ def fused_lora_linear(
                 lora_b.weight,
                 scaling,
                 base.out_features,
+                dropout_mod.p,
             )
         return _FusedMxfp8LoraLinearNoDropFn.apply(
             x,
@@ -410,6 +496,5 @@ def fused_lora_linear(
             base.out_features,
         )
     if has_drop:
-        x_drop = F.dropout(x, p=dropout_mod.p, training=True)
-        return _FusedLoraLinearFn.apply(x, x_drop, base.weight, lora_a.weight, lora_b.weight, scaling)
+        return _FusedLoraLinearFn.apply(x, base.weight, lora_a.weight, lora_b.weight, scaling, dropout_mod.p)
     return _FusedLoraLinearNoDropFn.apply(x, base.weight, lora_a.weight, lora_b.weight, scaling)

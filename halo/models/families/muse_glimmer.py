@@ -31,7 +31,7 @@ from halo.kernels.fused_glu_fp8 import (
 )
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_fused_sigmoid_mul
+from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_lora_linear_kernels
 from halo.kernels.mxfp4_mm import is_mxfp4_codes
 from halo.kernels.mxfp8_frozen_linear import (
     MXFP8_ATTN_PROJECTIONS,
@@ -798,7 +798,7 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
             sig_key = (wq.dtype, wq.device)
             if sig_key not in seen_sigmoid:
                 seen_sigmoid.add(sig_key)
-                warm_fused_sigmoid_mul(wq.device, wq.dtype)
+                warm_lora_linear_kernels(wq.device, wq.dtype)
             head_dim = module.head_dim
             num_q_heads = wq.shape[0] // head_dim
             num_kv_heads = wk.shape[0] // head_dim
