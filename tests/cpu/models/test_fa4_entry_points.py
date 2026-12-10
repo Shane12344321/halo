@@ -3,6 +3,7 @@
 transformers reads which kwargs to forward off the varlen signature, so a wrapper hiding it drops them silently."""
 
 import collections
+import contextlib
 import inspect
 import sys
 import types
@@ -18,7 +19,7 @@ from halo.configs.script_arguments import ModelArguments
 from halo.entrypoints import reward_scoring
 from halo.model_loading import model_preparation
 from halo.model_loading.parallel import whole_model
-from halo.models.attention import fa4_entry_points
+from halo.models.attention import cudnn_short_rows, fa4_entry_points
 from halo.models.attention.backend_setup import install_fa4_varlen_softcap_refusal
 from halo.models.attention.gpt_oss_sinks import install_fa4_trainable_sink_rescale
 from tests.common.models import TINY_QWEN35_CONFIG
@@ -144,6 +145,112 @@ def test_the_family_patches_install_it_for_every_fa4_load(monkeypatch, attn_impl
     monkeypatch.setattr(model_preparation, _FA4_LOAD_PATCH, lambda: calls.append(1))
     model_preparation.apply_family_patches(Qwen3Config(), attn_implementation)
     assert bool(calls) is installs
+
+
+def _short_row_kwargs(**overrides) -> dict:
+    kwargs = {"softmax_scale": 0.125, "causal": True, "deterministic": False}
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _qkv(seq: int, *, heads: int = 4, kv_heads: int = 2, head_dim: int = 16, dtype=torch.bfloat16, batch: int = 1):
+    return (
+        torch.randn(batch, seq, heads, head_dim, dtype=dtype),
+        torch.randn(batch, seq, kv_heads, head_dim, dtype=dtype),
+        torch.randn(batch, seq, kv_heads, head_dim, dtype=dtype),
+    )
+
+
+@pytest.mark.parametrize(
+    ("seq", "overrides", "qkv_kwargs", "routed"),
+    [
+        (2048, {}, {}, True),
+        (16, {}, {}, True),
+        (2049, {}, {}, False),
+        (1024, {"causal": False}, {}, False),
+        (1024, {"window_size": (1022, 1022)}, {}, False),
+        (1024, {"window_size": (1023, 1023)}, {}, True),
+        (1024, {"window_size": (2047, 2047)}, {}, True),
+        (1024, {"window_size": (-1, -1)}, {}, True),
+        (1024, {"window_size": (None, None)}, {}, True),
+        (1024, {}, {"batch": 2}, False),
+        (1024, {"softcap": 30.0}, {}, False),
+        (1024, {"return_lse": True}, {}, False),
+        (1024, {"deterministic": True}, {}, False),
+        (1024, {"learnable_sink": torch.zeros(4)}, {}, False),
+        (1024, {}, {"head_dim": 256}, False),
+        (1024, {}, {"dtype": torch.float32}, False),
+        (1024, {}, {"heads": 3, "kv_heads": 2}, False),
+    ],
+)
+def test_only_plain_short_causal_rows_take_cudnn(seq, overrides, qkv_kwargs, routed):
+    """A window short of the row, a softcap, a sink, an lse request, determinism, a wide head, a second row or a row past
+    2,048 tokens keeps FA4."""
+    q, k, v = _qkv(seq, **qkv_kwargs)
+    assert cudnn_short_rows.is_cudnn_short_row_call(q, k, v, _short_row_kwargs(**overrides)) is routed
+
+
+def test_the_short_row_route_leaves_the_varlen_entry_point_and_every_other_call_to_fa4(fake_cute, monkeypatch):
+    """Through the installed wrapper: a routed call returns FA4's (out, lse) pair with no lse and never reaches FA4,
+    an unrouted one reaches FA4 with its arguments unchanged, and the varlen entry point is not wrapped."""
+    routed = []
+
+    def reference(q, k, v, softmax_scale):
+        routed.append(softmax_scale)
+        return q * 2
+
+    monkeypatch.setattr(cudnn_short_rows, "_cudnn_causal", reference)
+    kernel, varlen = fake_cute.flash_attn_func, fake_cute.flash_attn_varlen_func
+    assert cudnn_short_rows.install_fa4_short_rows_on_cudnn()
+    assert fake_cute.flash_attn_varlen_func is varlen
+    assert flash_utils._flash_fn is fake_cute.flash_attn_func is not kernel
+
+    q, k, v = _qkv(1024)
+    out, lse = fake_cute.flash_attn_func(q, k, v, **_short_row_kwargs())
+    assert torch.equal(out, q * 2) and lse is None and routed == [0.125] and not kernel.calls
+
+    long_q, long_k, long_v = _qkv(4096)
+    windowed = _short_row_kwargs(window_size=(511, 511))
+    assert fake_cute.flash_attn_func(long_q, long_k, long_v, **_short_row_kwargs()) is long_q
+    assert fake_cute.flash_attn_func(q, k, v, **windowed) is q
+    assert [call[1] for call in kernel.calls] == [_short_row_kwargs(), windowed]
+    assert _supports_mapping(fake_cute.flash_attn_func) == _supports_mapping(kernel)
+
+
+@pytest.mark.parametrize(
+    ("blackwell", "flag", "installs"), [(True, "1", True), (True, "0", False), (False, "1", False)]
+)
+def test_the_family_patches_route_short_rows_to_cudnn_only_on_blackwell_and_by_default(
+    monkeypatch, blackwell, flag, installs
+):
+    """On by default for an FA4 load on Blackwell; HALO_CUDNN_SHORT_ROWS=0 keeps every row on FA4."""
+    calls = []
+    monkeypatch.setenv("HALO_CUDNN_SHORT_ROWS", flag)
+    monkeypatch.setattr(model_preparation, "is_blackwell_gpu", lambda: blackwell)
+    monkeypatch.setattr(model_preparation, "install_fa4_short_rows_on_cudnn", lambda: calls.append(1))
+    monkeypatch.setattr(model_preparation, _FA4_LOAD_PATCH, lambda: None)
+    model_preparation.apply_family_patches(Qwen3Config(), FA4)
+    assert bool(calls) is installs
+
+
+@pytest.mark.parametrize("seq", [1, 777, 1024, 1025, 2048])
+def test_a_short_row_padded_to_its_bucket_matches_the_unpadded_causal_call(monkeypatch, seq):
+    """The bucket's end padding changes no real row: outputs and q/k/v gradients equal the unpadded causal call's (torch's
+    math kernel stands in for cuDNN on CPU)."""
+    monkeypatch.setattr(cudnn_short_rows, "sdpa_kernel", lambda backend: contextlib.nullcontext())
+    q, k, v = (t.double().requires_grad_() for t in _qkv(seq, heads=4, kv_heads=2, head_dim=8))
+    grad = torch.randn(1, seq, 4, 8, dtype=torch.double)
+    out = cudnn_short_rows._cudnn_causal(q, k, v, 0.3)
+    assert out.shape == (1, seq, 4, 8)
+    grads = torch.autograd.grad(out, (q, k, v), grad)
+    q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q2.transpose(1, 2), k2.transpose(1, 2), v2.transpose(1, 2), is_causal=True, scale=0.3, enable_gqa=True
+    ).transpose(1, 2)
+    ref_grads = torch.autograd.grad(ref, (q2, k2, v2), grad)
+    torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
+    for got, expected in zip(grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, expected, rtol=1e-12, atol=1e-12)
 
 
 class _Built(Exception):
