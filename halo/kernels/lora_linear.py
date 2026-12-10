@@ -9,7 +9,12 @@ import torch.nn as nn
 import triton
 import triton.language as tl
 
-from halo.kernels.mxfp8_frozen_linear import Mxfp8FrozenLinear, frozen_dgrad, frozen_fprop
+from halo.kernels.mxfp8_frozen_linear import (
+    Mxfp8FrozenLinear,
+    frozen_dgrad,
+    mxfp8_scaled_mm,
+    quantize_mxfp8_blocked,
+)
 
 # Elementwise kernels take their length as a count of VEC-element vectors: a length Triton knows divides by 16 lets
 # the bounds mask cover whole vectors, so masked loads and stores run 16 bytes wide instead of one element at a time.
@@ -296,7 +301,9 @@ class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
         x_drop_2d, keep, ctx.dropout_scale = _lora_dropout(x_2d, dropout_p)
         a_out = torch.mm(x_drop_2d, lora_a.t())
         if weight_q is not None and weight_scale is not None:
-            out = frozen_fprop(x_2d, x_q, x_scale, weight_q, weight_scale, x.dtype)
+            if x_q is None or x_scale is None:
+                x_q, x_scale = quantize_mxfp8_blocked(x_2d)
+            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
         else:
             out = torch.mm(x_2d, weight_bf16.t())
         out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
@@ -350,7 +357,9 @@ class _FusedMxfp8LoraLinearNoDropFn(torch.autograd.Function):
         x_2d = x.reshape(-1, orig_shape[-1])
         a_out = torch.mm(x_2d, lora_a.t())
         if weight_q is not None and weight_scale is not None:
-            out = frozen_fprop(x_2d, x_q, x_scale, weight_q, weight_scale, x.dtype)
+            if x_q is None or x_scale is None:
+                x_q, x_scale = quantize_mxfp8_blocked(x_2d)
+            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
         else:
             out = torch.mm(x_2d, weight_bf16.t())
         out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)

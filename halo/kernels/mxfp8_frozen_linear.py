@@ -250,23 +250,6 @@ def mxfp8_scaled_mm(
     return torch.mm(a_f, b_f.t()).to(out_dtype)
 
 
-def frozen_fprop(
-    x_2d: torch.Tensor,
-    x_q: torch.Tensor | None,
-    x_scale: torch.Tensor | None,
-    weight_q: torch.Tensor,
-    weight_scale: torch.Tensor,
-    out_dtype: torch.dtype,
-) -> torch.Tensor:
-    """``x_2d @ W.T`` from a frozen linear's quantized weight: MXFP8 through cuBLAS (reusing ``x_q``/``x_scale`` when
-    given), or MXFP4 through quack when the weight was stored as MXFP4."""
-    if is_mxfp4_codes(weight_q):
-        return mxfp4_mm(x_2d, weight_q, weight_scale, out_dtype)
-    if x_q is None or x_scale is None:
-        x_q, x_scale = quantize_mxfp8_blocked(x_2d)
-    return mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=out_dtype)
-
-
 def frozen_dgrad(
     grad_2d: torch.Tensor, weight_t_q: torch.Tensor, weight_t_scale: torch.Tensor, out_dtype: torch.dtype
 ) -> torch.Tensor:
@@ -278,8 +261,10 @@ def frozen_dgrad(
     return mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=out_dtype)
 
 
-def _quantize_rows(w: torch.Tensor, fp4: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    return quantize_mxfp4_blocked(w) if fp4 else quantize_mxfp8_blocked(w)
+def _quantize_transposed(w: torch.Tensor, fp4: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """The dgrad copy of ``w``: its transpose quantized to MXFP4 under ``fp4``, else MXFP8."""
+    w_t = w.t().contiguous()
+    return quantize_mxfp4_blocked(w_t) if fp4 else quantize_mxfp8_blocked(w_t)
 
 
 class _Mxfp8FrozenLinearFn(torch.autograd.Function):
@@ -297,7 +282,8 @@ class _Mxfp8FrozenLinearFn(torch.autograd.Function):
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
         if weight_q is not None and weight_scale is not None:
-            out = frozen_fprop(x_2d, None, None, weight_q, weight_scale, x.dtype)
+            x_q, x_scale = quantize_mxfp8_blocked(x_2d)
+            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
         else:
             out = torch.mm(x_2d, weight_bf16.t())
         ctx.save_for_backward(weight_t_q, weight_t_scale)
@@ -464,16 +450,15 @@ class Mxfp8FrozenLinear(nn.Module):
         quantize_forward: bool,
         backing: tuple[SafetensorsWeightRef | None, torch.Tensor | None],
         fp4_dgrad: bool = False,
-        fp4_fprop: bool = False,
     ) -> Mxfp8FrozenLinear:
         w = linear.weight
         out_features, in_features = w.shape
         resolved_ref, cpu_weight = backing
         devices = [w.device] if w.is_cuda else []
         with torch.random.fork_rng(devices=devices), torch.no_grad():
-            wt_q, wt_scale = _quantize_rows(w.data.t().contiguous(), fp4_dgrad)
+            wt_q, wt_scale = _quantize_transposed(w.data, fp4_dgrad)
             if quantize_forward:
-                w_q, w_scale = _quantize_rows(w.data, fp4_fprop)
+                w_q, w_scale = quantize_mxfp8_blocked(w.data)
                 weight_bf16 = None
             else:
                 w_q, w_scale = None, None
@@ -594,7 +579,7 @@ class Mxfp8FrozenLinear(nn.Module):
         dev = self.weight_t_q.device
         with torch.no_grad():
             w_new = tensor.to(device=dev, dtype=self.orig_dtype)
-            wt_q, wt_scale = _quantize_rows(w_new.t().contiguous(), is_mxfp4_codes(self.weight_t_q))
+            wt_q, wt_scale = _quantize_transposed(w_new, is_mxfp4_codes(self.weight_t_q))
             self._buffers["weight_t_q"] = wt_q
             self._buffers["weight_t_scale"] = wt_scale
             if "weight" in self._parameters and self._parameters["weight"] is not None:
@@ -602,8 +587,7 @@ class Mxfp8FrozenLinear(nn.Module):
             elif self.quantize_forward:
                 self._weight_ref = None
                 if w_new.numel() * w_new.element_size() <= _MAX_CPU_BACKUP_BYTES:
-                    fp4 = self.weight_q is not None and is_mxfp4_codes(self.weight_q)
-                    w_q, w_scale = _quantize_rows(w_new, fp4)
+                    w_q, w_scale = quantize_mxfp8_blocked(w_new)
                     self._buffers["weight_q"] = w_q
                     self._buffers["weight_scale"] = w_scale
                     self._cpu_weight = w_new.detach().to("cpu", copy=True)
@@ -662,11 +646,10 @@ def apply_mxfp8_frozen_linear(
     min_dim: int = _MIN_MXFP8_DIM,
     weight_ref: SafetensorsWeightRef | None = None,
     fp4_dgrad: bool = False,
-    fp4_fprop: bool = False,
 ) -> bool:
     """Replace a frozen BF16 base ``nn.Linear`` at ``getattr(parent, attr)`` (or its PEFT ``.base_layer``) with
-    :class:`Mxfp8FrozenLinear`, whose dgrad copy is MXFP4 under ``fp4_dgrad`` and forward copy under ``fp4_fprop``.
-    Returns True when converted; idempotent."""
+    :class:`Mxfp8FrozenLinear`, whose dgrad copy is MXFP4 under ``fp4_dgrad``. Returns True when converted;
+    idempotent."""
     target = getattr(parent, attr, None)
     if target is None or isinstance(target, Mxfp8FrozenLinear):
         return False
@@ -684,7 +667,6 @@ def apply_mxfp8_frozen_linear(
         quantize_forward=backing is not None,
         backing=backing or (None, None),
         fp4_dgrad=fp4_dgrad,
-        fp4_fprop=fp4_fprop,
     )
     if base is None:
         setattr(parent, attr, converted)
@@ -702,7 +684,6 @@ def apply_mxfp8_projection_set(
     quantize_forward: bool = True,
     min_dim: int = _MIN_MXFP8_DIM,
     fp4_dgrad: bool = False,
-    fp4_fprop: bool = False,
 ) -> tuple[int, int]:
     """Convert the named projection attributes on ``parent`` and return ``(converted_fwd, converted_dgrad)``."""
     converted_fwd = 0
@@ -718,7 +699,6 @@ def apply_mxfp8_projection_set(
             min_dim=min_dim,
             weight_ref=ref,
             fp4_dgrad=fp4_dgrad,
-            fp4_fprop=fp4_fprop,
         ):
             child = getattr(parent, attr)
             base = getattr(child, "base_layer", child)
@@ -757,18 +737,15 @@ def warm_mxfp8_frozen_linear(device: torch.device, dtype: torch.dtype = torch.bf
         mxfp8_scaled_mm(aq, as_, bq.t(), bs_, out_dtype=dtype)
 
 
-def warm_mxfp4_copies(model: nn.Module) -> int:
-    """Compile the MXFP4 GEMM path once per distinct MXFP4 weight copy under ``model``; returns how many shapes it
-    warmed."""
+def warm_mxfp4_dgrad_copies(model: nn.Module) -> int:
+    """Compile the MXFP4 dgrad path once per distinct MXFP4 transposed copy under ``model``; returns how many shapes
+    it warmed."""
     seen: set[tuple[tuple[int, ...], torch.device]] = set()
     for module in model.modules():
-        if not isinstance(module, Mxfp8FrozenLinear):
+        if not isinstance(module, Mxfp8FrozenLinear) or not is_mxfp4_codes(module.weight_t_q):
             continue
-        for codes, scales in ((module.weight_q, module.weight_scale), (module.weight_t_q, module.weight_t_scale)):
-            if codes is None or not is_mxfp4_codes(codes):
-                continue
-            key = (tuple(codes.shape), codes.device)
-            if key not in seen:
-                seen.add(key)
-                warm_mxfp4_mm(codes, scales, module.orig_dtype)
+        key = (tuple(module.weight_t_q.shape), module.weight_t_q.device)
+        if key not in seen:
+            seen.add(key)
+            warm_mxfp4_mm(module.weight_t_q, module.weight_t_scale, module.orig_dtype)
     return len(seen)
