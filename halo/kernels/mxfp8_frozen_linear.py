@@ -32,6 +32,8 @@ MXFP8_MLP_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 MXFP8_ATTN_PROJECTIONS = ("q_proj", "gate_proj", "o_proj")
 _MIN_MXFP8_DIM = 1024
 _MAX_CPU_BACKUP_BYTES = 64 * (1 << 20)
+# 32-element blocks per quantizer program: 8 KiB of contiguous BF16 per load keeps B200 HBM near 5 TB/s.
+_QUANTIZE_BLOCKS_PER_PROGRAM = 128
 _AMAX_RATIO_FLOOR = 1.17549435e-38  # 2^-126, smallest normal fp32
 _INV_SCALE_EXP127 = 5.877471754111438e-39  # 2^-127
 _FLOAT8_BUFFER_NAMES = frozenset({"weight_q", "weight_scale", "weight_t_q", "weight_t_scale"})
@@ -131,64 +133,35 @@ def from_blocked_scales(blocked: torch.Tensor, rows: int, cols: int) -> torch.Te
     return unswizzled[:rows, :cols].contiguous()
 
 
-@triton.jit(do_not_specialize=["rows", "k", "stride_m", "k_blocks", "cb"])
-def _quantize_mxfp8_blocked_kernel(
-    x_ptr,
-    q_ptr,
-    scales_ptr,
-    rows,
-    k,
-    stride_m,
-    k_blocks,
-    cb,
-):
-    pid_m = tl.program_id(0)
-    pid_c = tl.program_id(1)
-    r_tile = pid_m >> 2
-    r_sub = pid_m & 3
-    r_rem = tl.arange(0, 32)
-    row_offs = pid_m * 32 + r_rem
-    r_mask = row_offs < rows
-    e_offs = tl.arange(0, 32)
-    tile_base = (r_tile * cb + pid_c).to(tl.int64) * 512
-
-    for c_in in tl.static_range(4):
-        c_idx = pid_c * 4 + c_in
-        scale_offs = tile_base + r_rem.to(tl.int64) * 16 + r_sub * 4 + c_in
-        if c_idx < k_blocks:
-            col_offs = c_idx * 32 + e_offs
-            vals = tl.load(
-                x_ptr + row_offs[:, None].to(tl.int64) * stride_m + col_offs[None, :],
-                mask=r_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
-            amax = tl.max(tl.abs(vals), axis=1).to(tl.float32)
-            # Check nonfinite per element directly since tl.max ignores NaN by default.
-            val_bits = vals.to(tl.int32, bitcast=True)
-            is_nonfinite = tl.max(((val_bits & 0x7F800000) == 0x7F800000).to(tl.int32), axis=1) != 0
-            # Round-up e8m0 scale via exact IEEE-754 bit math so no finite element saturates E4M3_MAX.
-            ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38).to(tl.float32)
-            bits = ratio.to(tl.int32, bitcast=True)
-            biased_exp = tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 254).to(tl.int32)
-            inv_bits = ((254 - biased_exp) << 23).to(tl.int32)
-            inv_scale = tl.where(
-                biased_exp < 254,
-                inv_bits.to(tl.float32, bitcast=True),
-                tl.full([32], 5.877471754111438e-39, dtype=tl.float32),
-            )
-            q = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(tl.float32).to(tl.float8e4nv)
-            tl.store(
-                q_ptr + row_offs[:, None].to(tl.int64) * k + col_offs[None, :],
-                q,
-                mask=r_mask[:, None],
-            )
-            e8m0_finite = biased_exp.to(tl.uint8)
-            e8m0_val = tl.where(is_nonfinite, tl.full([32], 255, dtype=tl.uint8), e8m0_finite)
-            e8m0_u8 = tl.where(r_mask, e8m0_val, tl.zeros([32], dtype=tl.uint8))
-            tl.store(scales_ptr + scale_offs, e8m0_u8)
-        else:
-            zeros = tl.zeros([32], dtype=tl.uint8)
-            tl.store(scales_ptr + scale_offs, zeros)
+@triton.jit(do_not_specialize=["n_blocks", "k_blocks", "cb"])
+def _quantize_mxfp8_blocked_kernel(x_ptr, q_ptr, scales_ptr, n_blocks, k_blocks, cb, BLOCKS: tl.constexpr):
+    """Quantize ``BLOCKS`` consecutive 32-element blocks of a contiguous ``[rows, k]`` tensor read as one flat run, and
+    scatter each block's e8m0 scale into the 128x4 swizzle; the caller zero-fills the padding of a partial tile."""
+    blk = tl.program_id(0).to(tl.int64) * BLOCKS + tl.arange(0, BLOCKS)
+    b_mask = blk < n_blocks
+    offs = blk[:, None] * 32 + tl.arange(0, 32)[None, :]
+    vals = tl.load(x_ptr + offs, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(vals), axis=1).to(tl.float32)
+    # Check nonfinite per element directly since tl.max ignores NaN by default.
+    val_bits = vals.to(tl.int32, bitcast=True)
+    is_nonfinite = tl.max(((val_bits & 0x7F800000) == 0x7F800000).to(tl.int32), axis=1) != 0
+    # Round-up e8m0 scale via exact IEEE-754 bit math so no finite element saturates E4M3_MAX.
+    ratio = tl.maximum(amax * (1.0 / 448.0), 1.17549435e-38).to(tl.float32)
+    bits = ratio.to(tl.int32, bitcast=True)
+    biased_exp = tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 254).to(tl.int32)
+    inv_bits = ((254 - biased_exp) << 23).to(tl.int32)
+    inv_scale = tl.where(
+        biased_exp < 254,
+        inv_bits.to(tl.float32, bitcast=True),
+        tl.full([BLOCKS], 5.877471754111438e-39, dtype=tl.float32),
+    )
+    q = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(tl.float32).to(tl.float8e4nv)
+    tl.store(q_ptr + offs, q, mask=b_mask[:, None])
+    e8m0_u8 = tl.where(is_nonfinite, 255, biased_exp).to(tl.uint8)
+    row = blk // k_blocks
+    col = blk - row * k_blocks
+    scale_offs = ((row // 128) * cb + col // 4) * 512 + (row % 32) * 16 + ((row // 32) % 4) * 4 + col % 4
+    tl.store(scales_ptr + scale_offs, e8m0_u8, mask=b_mask)
 
 
 def quantize_mxfp8_blocked_eager(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -211,6 +184,26 @@ def quantize_mxfp8_blocked_eager(x_2d: torch.Tensor) -> tuple[torch.Tensor, torc
     return q, scales_u8.view(torch.float8_e8m0fnu)
 
 
+def launch_quantize_mxfp8_blocked(x_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the Triton quantizer on a contiguous 2D ``[M, K]`` (``K % 32 == 0``) tensor wherever Triton runs it,
+    returning what :func:`quantize_mxfp8_blocked` returns."""
+    rows, k = x_c.shape
+    k_blocks = k // MXFP8_BLOCK_SIZE
+    rb = (rows + 127) // 128
+    cb = (k_blocks + 3) // 4
+    q = torch.empty((rows, k), device=x_c.device, dtype=torch.float8_e4m3fn)
+    n_blocks = rows * k_blocks
+    partial_tile = rows % 128 != 0 or k_blocks % 4 != 0 or n_blocks == 0
+    alloc = torch.zeros if partial_tile else torch.empty
+    scales_u8 = alloc((rb * 128 * cb * 4,), device=x_c.device, dtype=torch.uint8)
+    if n_blocks > 0:
+        blocks = _QUANTIZE_BLOCKS_PER_PROGRAM
+        _quantize_mxfp8_blocked_kernel[(triton.cdiv(n_blocks, blocks),)](
+            x_c, q, scales_u8, n_blocks, k_blocks, cb, BLOCKS=blocks
+        )
+    return q, scales_u8.view(torch.float8_e8m0fnu)
+
+
 def quantize_mxfp8_blocked(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize 2D ``[M, K]`` (``K % 32 == 0``) to ``(float8_e4m3fn [M, K], blocked float8_e8m0fnu)`` using round-up
     e8m0 block scales (setting ``0xFF`` on any Inf/NaN block)."""
@@ -222,26 +215,7 @@ def quantize_mxfp8_blocked(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
         and x_c.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and supports_mxfp8_device(x_c.device)
     ):
-        rows, k = x_c.shape
-        k_blocks = k // MXFP8_BLOCK_SIZE
-        rb = (rows + 127) // 128
-        cb = (k_blocks + 3) // 4
-        q = torch.empty((rows, k), device=x_c.device, dtype=torch.float8_e4m3fn)
-        scales_u8 = torch.empty((rb * 128 * cb * 4,), device=x_c.device, dtype=torch.uint8)
-        if rows > 0 and k > 0:
-            _quantize_mxfp8_blocked_kernel[(rb * 4, cb)](
-                x_c,
-                q,
-                scales_u8,
-                rows,
-                k,
-                x_c.stride(0),
-                k_blocks,
-                cb,
-            )
-        else:
-            scales_u8.zero_()
-        return q, scales_u8.view(torch.float8_e8m0fnu)
+        return launch_quantize_mxfp8_blocked(x_c)
     return quantize_mxfp8_blocked_eager(x_c)
 
 
