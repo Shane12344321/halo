@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope
+from tests.common.repo import probe_findings
 
 
 def _reference_qk_norm_rope(
@@ -89,6 +90,44 @@ def test_fused_qk_norm_rope_single_output_backward(only_output):
         ko_ours.sum().backward()
         torch.testing.assert_close(k_ours.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
         assert q_ours.grad is None or torch.equal(q_ours.grad, torch.zeros_like(q_ours))
+
+
+_INTERPRETED_MARKER = "QK_NORM_ROPE_MISMATCHES:"
+_INTERPRETED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.cpu.kernels.qk_norm_rope_kernel_reference import interpreted_qk_norm_rope_findings
+print({_INTERPRETED_MARKER!r} + "|".join(interpreted_qk_norm_rope_findings()))
+"""
+
+
+def test_the_kernels_match_a_float64_reference_under_the_interpreter() -> None:
+    """In a fresh process: the forward and backward kernels' outputs and gradients within fp32 and bf16 rounding of a
+    float64 reference, over partial programs, masked columns, batched cos tables and NoPE; and no row count or RoPE
+    table selects a new binary."""
+    assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
+
+
+def test_the_cuda_kernels_match_a_float64_reference_at_muse_glimmer_heads() -> None:
+    """32 query and 2 KV heads of 128 over 1,000 bf16 tokens: outputs and gradients within bf16 rounding of float64."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    torch.manual_seed(5)
+    q = torch.randn(1, 1000, 32, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 1000, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    angles = torch.randn(1, 1000, 128, device="cuda")
+    cos, sin = angles.cos().to(torch.bfloat16), angles.sin().to(torch.bfloat16)
+    dq, dk = torch.randn_like(q), torch.randn_like(k)
+    for c, s in ((cos, sin), (None, None)):
+        outs = fused_qk_norm_rope(q, k, c, s, 1e-6, 3.87)
+        grads = torch.autograd.grad(outs, (q, k), (dq, dk))
+        q64, k64 = (t.detach().double().requires_grad_() for t in (q, k))
+        refs = _reference_qk_norm_rope(
+            q64, k64, *((c.double(), s.double()) if c is not None else (None, None)), 1e-6, 3.87
+        )
+        ref_grads = torch.autograd.grad(refs, (q64, k64), (dq.double(), dk.double()))
+        for got, ref in zip((*outs, *grads), (*refs, *ref_grads), strict=True):
+            assert ((got.double() - ref).norm() / ref.norm()).item() < 1e-2
 
 
 if __name__ == "__main__":
