@@ -40,7 +40,6 @@ from halo.kernels.mxfp8_frozen_linear import (
     apply_mxfp8_projection_set,
     build_safetensors_weight_map,
     has_active_peft_lora,
-    is_mxfp4_codes,
     is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
     supports_mxfp8_device,
