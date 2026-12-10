@@ -14,7 +14,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import fp4_frozen_dgrad_enabled
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
@@ -31,6 +30,7 @@ from halo.kernels.fused_glu_fp8 import (
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_lora_linear_kernels
+from halo.kernels.mxfp4_mm import resolve_mxfp4_dgrad, warm_mxfp4_dgrad
 from halo.kernels.mxfp8_frozen_linear import (
     MXFP8_ATTN_PROJECTIONS,
     MXFP8_MLP_PROJECTIONS,
@@ -41,7 +41,6 @@ from halo.kernels.mxfp8_frozen_linear import (
     is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
     supports_mxfp8_device,
-    warm_mxfp4_dgrad_copies,
     warm_mxfp8_frozen_linear,
 )
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
@@ -676,6 +675,7 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
             weights_dir = cfg_path
     weight_map = build_safetensors_weight_map(weights_dir)
 
+    fp4_dgrad = resolve_mxfp4_dgrad()
     devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
     converted_fwd = 0
     converted_dgrad = 0
@@ -695,7 +695,7 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                     mod_name=mod_name,
                     weight_map=weight_map,
                     quantize_forward=True,
-                    fp4_dgrad=fp4_frozen_dgrad_enabled(),
+                    fp4_dgrad=fp4_dgrad,
                 )
                 converted_fwd += fwd_n
                 converted_dgrad += dgrad_n
@@ -719,9 +719,6 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
 
     total = converted_fwd + converted_dgrad
     if total > 0:
-        warmed_fp4 = warm_mxfp4_dgrad_copies(model) if fp4_frozen_dgrad_enabled() else 0
-        if warmed_fp4 and is_global_main_process():
-            logger.info("MLP frozen dgrad in MXFP4 (HALO_FP4_FROZEN_DGRAD): warmed %d weight shapes.", warmed_fp4)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if is_global_main_process():
@@ -765,6 +762,10 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 GluCombine.silu()(gate, up).sum().backward()
                 if w.dtype == torch.bfloat16:
                     warm_silu_mul_fp8_saved(w.shape[0], w.device, w.dtype)
+                    if is_mxfp8_frozen_base_enabled() and supports_mxfp8_device(w.device) and resolve_mxfp4_dgrad():
+                        # gate/up's and down_proj's dgrad: the weights are (intermediate, hidden) and its transpose.
+                        warm_mxfp4_dgrad(w.shape[0], w.shape[1], w.device, w.dtype)
+                        warm_mxfp4_dgrad(w.shape[1], w.shape[0], w.device, w.dtype)
         elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
             wq = _local_linear_weight(module.q_proj)
             wk = _local_linear_weight(module.k_proj)

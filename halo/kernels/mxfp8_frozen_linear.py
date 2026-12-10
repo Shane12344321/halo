@@ -21,7 +21,7 @@ import triton.language as tl
 from safetensors import safe_open
 
 from halo.env import mxfp8_frozen_base_enabled
-from halo.kernels.mxfp4_mm import is_mxfp4_codes, mxfp4_mm, quantize_mxfp4_blocked, warm_mxfp4_mm
+from halo.kernels.mxfp4_mm import is_mxfp4_codes, mxfp4_mm, quantize_mxfp4_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -735,17 +735,3 @@ def warm_mxfp8_frozen_linear(device: torch.device, dtype: torch.dtype = torch.bf
         aq, as_ = quantize_mxfp8_blocked(a)
         bq, bs_ = quantize_mxfp8_blocked(b)
         mxfp8_scaled_mm(aq, as_, bq.t(), bs_, out_dtype=dtype)
-
-
-def warm_mxfp4_dgrad_copies(model: nn.Module) -> int:
-    """Compile the MXFP4 dgrad path once per distinct MXFP4 transposed copy under ``model``; returns how many shapes
-    it warmed."""
-    seen: set[tuple[tuple[int, ...], torch.device]] = set()
-    for module in model.modules():
-        if not isinstance(module, Mxfp8FrozenLinear) or not is_mxfp4_codes(module.weight_t_q):
-            continue
-        key = (tuple(module.weight_t_q.shape), module.weight_t_q.device)
-        if key not in seen:
-            seen.add(key)
-            warm_mxfp4_mm(module.weight_t_q, module.weight_t_scale, module.orig_dtype)
-    return len(seen)

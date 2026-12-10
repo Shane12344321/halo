@@ -5,10 +5,15 @@ block-scaled GEMM against the weight, or its transpose, held once as MXFP4."""
 from __future__ import annotations
 
 import functools
+import logging
 
 import torch
 import triton
 import triton.language as tl
+
+from halo.env import fp4_frozen_dgrad_setting
+
+logger = logging.getLogger(__name__)
 
 MXFP4_BLOCK_SIZE = 32
 # 32-element blocks per quantizer program; 128 x 64 bytes of BF16 per load measured fastest on B200.
@@ -36,17 +41,60 @@ def _quantize_mxfp4_blocked_kernel(x_ptr, q_ptr, scales_ptr, n_blocks, k_blocks,
     block_mask = b < n_blocks
     vals = tl.load(x_ptr + b[:, None] * 32 + tl.arange(0, 32)[None, :], mask=block_mask[:, None], other=0.0)
     vals = vals.to(tl.float32)
+    # A block holding Inf or NaN gets e8m0's NaN scale (255), so the GEMM carries the non-finite value through.
+    is_nonfinite = tl.max(((vals.to(tl.int32, bitcast=True) & 0x7F800000) == 0x7F800000).to(tl.int32), axis=1) != 0
     # Round-up power-of-two scale, so every finite block's largest element lands at or below e2m1's 6.
     ratio = tl.maximum(tl.max(tl.abs(vals), axis=1) * (1.0 / 6.0), 1.17549435e-38).to(tl.float32)
     biased_exp = tl.minimum(((ratio.to(tl.int32, bitcast=True) + 0x007FFFFF) >> 23) & 0xFF, 254)
-    inv_scale = ((254 - biased_exp) << 23).to(tl.float32, bitcast=True)
+    inv_scale = tl.where(
+        biased_exp < 254,
+        ((254 - biased_exp) << 23).to(tl.float32, bitcast=True),
+        tl.full([BLOCKS], 5.877471754111438e-39, dtype=tl.float32),
+    )
     even, odd = tl.split(tl.reshape(vals * inv_scale[:, None], (BLOCKS, 16, 2)))
     codes = (_e2m1x2(odd, even) & 0xFF).to(tl.uint8)
     tl.store(q_ptr + b[:, None] * 16 + tl.arange(0, 16)[None, :], codes, mask=block_mask[:, None])
     row = b // k_blocks
     col = b % k_blocks
     scale_offs = ((row // 128) * cb + col // 4) * 512 + (row % 32) * 16 + ((row // 32) % 4) * 4 + col % 4
-    tl.store(scales_ptr + scale_offs, biased_exp.to(tl.uint8), mask=block_mask)
+    scales = tl.where(is_nonfinite, tl.full([BLOCKS], 255, dtype=tl.int32), biased_exp).to(tl.uint8)
+    tl.store(scales_ptr + scale_offs, scales, mask=block_mask)
+
+
+@functools.cache
+def is_quack_blockscaled_available() -> bool:
+    """Whether quack's block-scaled operand and GEMM import here."""
+    try:
+        from quack.blockscaled.operand import BlockScaledOperand  # noqa: F401, PLC0415 — optional dependency probe
+        from quack.gemm_interface import gemm  # noqa: F401, PLC0415 — optional dependency probe
+    except ImportError:
+        return False
+    return True
+
+
+@functools.cache
+def _warn_unavailable() -> None:
+    logger.warning(
+        "quack's block-scaled GEMM does not import, so the MLP's frozen dgrad stays MXFP8; install quack-kernels "
+        "0.6.4 for the MXFP4 dgrad, or set HALO_FP4_FROZEN_DGRAD=0 to silence this."
+    )
+
+
+def resolve_mxfp4_dgrad() -> bool:
+    """Whether the MLP's frozen dgrad runs in MXFP4: off under ``HALO_FP4_FROZEN_DGRAD=0``; under ``=1`` on, raising
+    when quack cannot import; unset, on wherever quack imports and otherwise off with a warning."""
+    setting = fp4_frozen_dgrad_setting()
+    if setting is False:
+        return False
+    if is_quack_blockscaled_available():
+        return True
+    if setting:
+        raise RuntimeError(
+            "HALO_FP4_FROZEN_DGRAD=1 needs quack's block-scaled GEMM (quack-kernels 0.6.4), which does not import; "
+            "install it or unset the variable."
+        )
+    _warn_unavailable()
+    return False
 
 
 @functools.cache
@@ -97,8 +145,12 @@ def mxfp4_mm(
     return gemm(a, b, out_dtype=out_dtype, tuned=False)
 
 
-def warm_mxfp4_mm(b_codes: torch.Tensor, b_scales: torch.Tensor, dtype: torch.dtype) -> None:
-    """Compile the quantizer and every GEMM tile configuration a step can reach against ``B``, at load."""
-    contract = b_codes.shape[1] * 2
-    for rows in _WARM_ROWS:
-        mxfp4_mm(torch.zeros((rows, contract), device=b_codes.device, dtype=dtype), b_codes, b_scales, dtype)
+def warm_mxfp4_dgrad(out_features: int, in_features: int, device: torch.device, dtype: torch.dtype) -> None:
+    """Compile the quantizer and every GEMM tile configuration a step can reach for the dgrad of an
+    ``(out_features, in_features)`` frozen weight, at load, against a zero stand-in of its MXFP4 transposed copy."""
+    with torch.no_grad():
+        b_codes, b_scales = quantize_mxfp4_blocked(
+            torch.zeros((in_features, out_features), device=device, dtype=dtype)
+        )
+        for rows in _WARM_ROWS:
+            mxfp4_mm(torch.zeros((rows, out_features), device=device, dtype=dtype), b_codes, b_scales, dtype)
