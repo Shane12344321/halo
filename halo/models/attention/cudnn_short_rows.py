@@ -34,17 +34,20 @@ _FA4_ONLY_KWARGS = (
 
 
 def is_cudnn_short_row_call(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kwargs: dict) -> bool:
-    """True for a self-attention, causal, windowless, unsoftcapped, nondeterministic 16-bit call of at most
-    :data:`CUDNN_SHORT_ROW_MAX_TOKENS` tokens per row and head_dim at most :data:`CUDNN_MAX_HEAD_DIM` that wants no lse."""
+    """True for a one-row, self-attention, causal, unsoftcapped, nondeterministic 16-bit call of at most
+    :data:`CUDNN_SHORT_ROW_MAX_TOKENS` tokens and head_dim at most :data:`CUDNN_MAX_HEAD_DIM` that wants no lse, whose
+    window, if any, covers the row. One row only: a batch gains nothing on cuDNN and would build a plan per size."""
     if not kwargs.get("causal", False) or kwargs.get("return_lse", False) or kwargs.get("deterministic", False):
         return False
-    if kwargs.get("softcap") or tuple(kwargs.get("window_size") or (None, None)) != (None, None):
+    if kwargs.get("softcap") or any(kwargs.get(name) is not None for name in _FA4_ONLY_KWARGS):
         return False
-    if any(kwargs.get(name) is not None for name in _FA4_ONLY_KWARGS):
-        return False
-    if q.dim() != 4 or q.dtype not in (torch.bfloat16, torch.float16):
+    if q.dim() != 4 or q.dtype not in (torch.bfloat16, torch.float16) or q.shape[0] != 1:
         return False
     seq = q.shape[1]
+    # Under the causal mask a window reaching back to the row's first token masks nothing more.
+    left = (kwargs.get("window_size") or (None, None))[0]
+    if left is not None and 0 <= left < seq - 1:
+        return False
     return (
         k.shape[1] == seq
         and seq <= CUDNN_SHORT_ROW_MAX_TOKENS

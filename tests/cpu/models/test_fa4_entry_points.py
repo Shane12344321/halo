@@ -153,11 +153,11 @@ def _short_row_kwargs(**overrides) -> dict:
     return kwargs
 
 
-def _qkv(seq: int, *, heads: int = 4, kv_heads: int = 2, head_dim: int = 16, dtype=torch.bfloat16):
+def _qkv(seq: int, *, heads: int = 4, kv_heads: int = 2, head_dim: int = 16, dtype=torch.bfloat16, batch: int = 1):
     return (
-        torch.randn(1, seq, heads, head_dim, dtype=dtype),
-        torch.randn(1, seq, kv_heads, head_dim, dtype=dtype),
-        torch.randn(1, seq, kv_heads, head_dim, dtype=dtype),
+        torch.randn(batch, seq, heads, head_dim, dtype=dtype),
+        torch.randn(batch, seq, kv_heads, head_dim, dtype=dtype),
+        torch.randn(batch, seq, kv_heads, head_dim, dtype=dtype),
     )
 
 
@@ -168,8 +168,12 @@ def _qkv(seq: int, *, heads: int = 4, kv_heads: int = 2, head_dim: int = 16, dty
         (16, {}, {}, True),
         (2049, {}, {}, False),
         (1024, {"causal": False}, {}, False),
-        (1024, {"window_size": (2047, 2047)}, {}, False),
+        (1024, {"window_size": (1022, 1022)}, {}, False),
+        (1024, {"window_size": (1023, 1023)}, {}, True),
+        (1024, {"window_size": (2047, 2047)}, {}, True),
+        (1024, {"window_size": (-1, -1)}, {}, True),
         (1024, {"window_size": (None, None)}, {}, True),
+        (1024, {}, {"batch": 2}, False),
         (1024, {"softcap": 30.0}, {}, False),
         (1024, {"return_lse": True}, {}, False),
         (1024, {"deterministic": True}, {}, False),
@@ -180,7 +184,8 @@ def _qkv(seq: int, *, heads: int = 4, kv_heads: int = 2, head_dim: int = 16, dty
     ],
 )
 def test_only_plain_short_causal_rows_take_cudnn(seq, overrides, qkv_kwargs, routed):
-    """A window, a softcap, a sink, an lse request, determinism, a wide head or a row past 2,048 tokens keeps FA4."""
+    """A window short of the row, a softcap, a sink, an lse request, determinism, a wide head, a second row or a row past
+    2,048 tokens keeps FA4."""
     q, k, v = _qkv(seq, **qkv_kwargs)
     assert cudnn_short_rows.is_cudnn_short_row_call(q, k, v, _short_row_kwargs(**overrides)) is routed
 
@@ -205,14 +210,16 @@ def test_the_short_row_route_leaves_the_varlen_entry_point_and_every_other_call_
     assert torch.equal(out, q * 2) and lse is None and routed == [0.125] and not kernel.calls
 
     long_q, long_k, long_v = _qkv(4096)
-    windowed = _short_row_kwargs(window_size=(2047, 2047))
+    windowed = _short_row_kwargs(window_size=(511, 511))
     assert fake_cute.flash_attn_func(long_q, long_k, long_v, **_short_row_kwargs()) is long_q
     assert fake_cute.flash_attn_func(q, k, v, **windowed) is q
     assert [call[1] for call in kernel.calls] == [_short_row_kwargs(), windowed]
     assert _supports_mapping(fake_cute.flash_attn_func) == _supports_mapping(kernel)
 
 
-@pytest.mark.parametrize(("blackwell", "flag", "installs"), [(True, "1", True), (True, "0", False), (False, "1", False)])
+@pytest.mark.parametrize(
+    ("blackwell", "flag", "installs"), [(True, "1", True), (True, "0", False), (False, "1", False)]
+)
 def test_the_family_patches_route_short_rows_to_cudnn_only_on_blackwell_and_by_default(
     monkeypatch, blackwell, flag, installs
 ):
