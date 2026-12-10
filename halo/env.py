@@ -129,8 +129,18 @@ def mxfp8_frozen_base_enabled() -> bool:
 
 
 def fp4_frozen_dgrad_enabled() -> bool:
-    """Whether the MLP's frozen-weight dgrad runs in MXFP4 (:mod:`halo.kernels.mxfp4_dgrad`); experimental."""
+    """Whether the MLP's frozen-weight dgrad runs in MXFP4 (:mod:`halo.kernels.mxfp4_mm`); experimental."""
     return env_flag("HALO_FP4_FROZEN_DGRAD", False)
+
+
+def fp4_frozen_fprop_enabled() -> bool:
+    """Whether the MLP's frozen-weight forward runs in MXFP4 (:mod:`halo.kernels.mxfp4_mm`); experimental."""
+    return env_flag("HALO_FP4_FROZEN_FPROP", False)
+
+
+def fp4_fprop_keep_last() -> int:
+    """How many final decoder layers keep their MLP forward in MXFP8 under ``HALO_FP4_FROZEN_FPROP``."""
+    return env_int("HALO_FP4_FPROP_KEEP_LAST", 8)
 
 
 def cudnn_short_rows_enabled() -> bool:

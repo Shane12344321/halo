@@ -1,6 +1,6 @@
-"""MXFP4 dgrad of a frozen linear on Blackwell: ``dY @ W`` with ``dY`` quantized to MXFP4 in one flat pass (32-element
-blocks, round-up e8m0 scales, e2m1 codes from ``cvt.rn.satfinite``) and ``W`` held once as an MXFP4 operand of the
-transposed weight, multiplied by quack's block-scaled GEMM."""
+"""MXFP4 GEMMs against a frozen linear's weight on Blackwell: the activation or gradient is quantized to MXFP4 in one
+flat pass (32-element blocks, round-up e8m0 scales, e2m1 codes from ``cvt.rn.satfinite``) and multiplied by quack's
+block-scaled GEMM against the weight, or its transpose, held once as MXFP4."""
 
 from __future__ import annotations
 
@@ -83,23 +83,22 @@ def is_mxfp4_codes(codes: torch.Tensor) -> bool:
     return codes.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
-def mxfp4_dgrad(
-    grad_2d: torch.Tensor, weight_t_codes: torch.Tensor, weight_t_scales: torch.Tensor, out_dtype: torch.dtype
+def mxfp4_mm(
+    a_2d: torch.Tensor, b_codes: torch.Tensor, b_scales: torch.Tensor, out_dtype: torch.dtype
 ) -> torch.Tensor:
-    """``grad_2d @ W`` for the transposed weight ``W.T`` held as :func:`quantize_mxfp4_blocked` output."""
+    """``a_2d @ B.T`` for ``B`` held as :func:`quantize_mxfp4_blocked` output, rows quantized along the contraction."""
     from quack.blockscaled.operand import BlockScaledOperand  # noqa: PLC0415 — optional dependency
     from quack.gemm_interface import gemm  # noqa: PLC0415 — optional dependency
 
-    g_codes, g_scales = quantize_mxfp4_blocked(grad_2d)
-    a = BlockScaledOperand.from_parts(g_codes, g_scales, "mxfp4")
-    b = BlockScaledOperand.from_parts(weight_t_codes, weight_t_scales, "mxfp4").mT
+    a_codes, a_scales = quantize_mxfp4_blocked(a_2d)
+    a = BlockScaledOperand.from_parts(a_codes, a_scales, "mxfp4")
+    b = BlockScaledOperand.from_parts(b_codes, b_scales, "mxfp4").mT
     # tuned=False: quack's autotuner would rerun on every new row count.
     return gemm(a, b, out_dtype=out_dtype, tuned=False)
 
 
-def warm_mxfp4_dgrad(weight_t_codes: torch.Tensor, weight_t_scales: torch.Tensor, dtype: torch.dtype) -> None:
-    """Compile the quantizer and every GEMM tile configuration a step can reach for this weight, at load."""
-    contract = weight_t_codes.shape[1] * 2
+def warm_mxfp4_mm(b_codes: torch.Tensor, b_scales: torch.Tensor, dtype: torch.dtype) -> None:
+    """Compile the quantizer and every GEMM tile configuration a step can reach against ``B``, at load."""
+    contract = b_codes.shape[1] * 2
     for rows in _WARM_ROWS:
-        grad = torch.zeros((rows, contract), device=weight_t_codes.device, dtype=dtype)
-        mxfp4_dgrad(grad, weight_t_codes, weight_t_scales, dtype)
+        mxfp4_mm(torch.zeros((rows, contract), device=b_codes.device, dtype=dtype), b_codes, b_scales, dtype)

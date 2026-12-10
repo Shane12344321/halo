@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import re
 from dataclasses import dataclass
 
 import torch
@@ -14,7 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import fp4_frozen_dgrad_enabled
+from halo.env import fp4_fprop_keep_last, fp4_frozen_dgrad_enabled, fp4_frozen_fprop_enabled
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
@@ -38,10 +39,11 @@ from halo.kernels.mxfp8_frozen_linear import (
     apply_mxfp8_projection_set,
     build_safetensors_weight_map,
     has_active_peft_lora,
+    is_mxfp4_codes,
     is_mxfp8_frozen_base_enabled,
     quantize_mxfp8_blocked,
     supports_mxfp8_device,
-    warm_mxfp4_dgrad_copies,
+    warm_mxfp4_copies,
     warm_mxfp8_frozen_linear,
 )
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
@@ -70,6 +72,7 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLay
 UPSTREAM_TEXT_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 
 _SAC_BUDGET_FRACTION = 0.88
+_LAYER_INDEX = re.compile(r"\.layers\.(\d+)\.")
 _SAC_MIN_RESERVE_BYTES = 6 * (1 << 30)
 ATTN_ONLY_CKPT_ATTR = "_halo_checkpoint_attn_only"
 FP8_SAVED_GLU_ATTR = "_halo_fp8_saved_glu"
@@ -506,7 +509,12 @@ def _conditional_generation_forward(
 
 def _has_quantized_mxfp8_forward(module: nn.Module) -> bool:
     base = getattr(module, "base_layer", module)
-    return isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward and not base.is_materialized
+    return (
+        isinstance(base, Mxfp8FrozenLinear)
+        and base.quantize_forward
+        and not base.is_materialized
+        and not is_mxfp4_codes(base.weight_q)
+    )
 
 
 def _glu_combine(mlp: nn.Module) -> GluCombine | None:
@@ -649,6 +657,20 @@ def _local_linear_weight(module: nn.Module) -> torch.Tensor | None:
     return local if isinstance(local, torch.Tensor) else weight
 
 
+def _layer_index(mod_name: str) -> int:
+    """The decoder layer index in a module path such as ``...layers.12.mlp``."""
+    match = _LAYER_INDEX.search(mod_name)
+    if match is None:
+        raise ValueError(f"no decoder layer index in module path {mod_name!r}")
+    return int(match.group(1))
+
+
+def _text_layer_count(model: nn.Module) -> int:
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", config)
+    return int(text_config.num_hidden_layers)
+
+
 def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
     """Convert frozen BF16 MLP and large attention (``q_proj``, ``gate_proj``, ``o_proj``; excluding ``k_proj`` and
     ``v_proj``) base weights to MXFP8 on single-GPU Blackwell, preserving RNG state via ``fork_rng``."""
@@ -680,6 +702,8 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
     converted_fwd = 0
     converted_dgrad = 0
     skipped_device = False
+    num_layers = _text_layer_count(model)
+    fp4_fprop_first_kept = num_layers - fp4_fprop_keep_last()
     with torch.random.fork_rng(devices=devices):
         for mod_name, module in model.named_modules():
             if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
@@ -696,6 +720,7 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                     weight_map=weight_map,
                     quantize_forward=True,
                     fp4_dgrad=fp4_frozen_dgrad_enabled(),
+                    fp4_fprop=fp4_frozen_fprop_enabled() and _layer_index(mod_name) < fp4_fprop_first_kept,
                 )
                 converted_fwd += fwd_n
                 converted_dgrad += dgrad_n
@@ -719,9 +744,9 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
 
     total = converted_fwd + converted_dgrad
     if total > 0:
-        warmed_fp4 = warm_mxfp4_dgrad_copies(model) if fp4_frozen_dgrad_enabled() else 0
+        warmed_fp4 = warm_mxfp4_copies(model) if fp4_frozen_dgrad_enabled() or fp4_frozen_fprop_enabled() else 0
         if warmed_fp4 and is_global_main_process():
-            logger.info("MLP frozen dgrad in MXFP4 (HALO_FP4_FROZEN_DGRAD): warmed %d weight shapes.", warmed_fp4)
+            logger.info("MLP frozen GEMMs in MXFP4: warmed %d weight shapes.", warmed_fp4)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if is_global_main_process():

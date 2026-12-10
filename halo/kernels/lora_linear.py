@@ -10,12 +10,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.kernels.mxfp8_frozen_linear import (
-    Mxfp8FrozenLinear,
-    frozen_dgrad,
-    mxfp8_scaled_mm,
-    quantize_mxfp8_blocked,
-)
+from halo.kernels.mxfp8_frozen_linear import Mxfp8FrozenLinear, frozen_dgrad, frozen_fprop
 
 _SIGMOID_MUL_BLOCK = 1024
 
@@ -217,9 +212,7 @@ class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
         x_drop_2d = x_drop.reshape(-1, orig_shape[-1])
         a_out = torch.mm(x_drop_2d, lora_a.t())
         if weight_q is not None and weight_scale is not None:
-            if x_q is None or x_scale is None:
-                x_q, x_scale = quantize_mxfp8_blocked(x_2d)
-            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
+            out = frozen_fprop(x_2d, x_q, x_scale, weight_q, weight_scale, x.dtype)
         else:
             out = torch.mm(x_2d, weight_bf16.t())
         out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
@@ -270,9 +263,7 @@ class _FusedMxfp8LoraLinearNoDropFn(torch.autograd.Function):
         x_2d = x.reshape(-1, orig_shape[-1])
         a_out = torch.mm(x_2d, lora_a.t())
         if weight_q is not None and weight_scale is not None:
-            if x_q is None or x_scale is None:
-                x_q, x_scale = quantize_mxfp8_blocked(x_2d)
-            out = mxfp8_scaled_mm(x_q, x_scale, weight_q.t(), weight_scale, out_dtype=x.dtype)
+            out = frozen_fprop(x_2d, x_q, x_scale, weight_q, weight_scale, x.dtype)
         else:
             out = torch.mm(x_2d, weight_bf16.t())
         out.addmm_(a_out, lora_b.t(), beta=1.0, alpha=scaling)
