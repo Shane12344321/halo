@@ -24,7 +24,7 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor.view(torch.int16)
 
 
-def _interpreted_codes(source: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+def interpreted_e4m3_codes(source: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """The e4m3 codes the interpreter writes for ``source`` under ``scales``. Its fp32-to-e4m3 conversion rounds up on
     the guard bit alone and ORs a rounding carry into the exponent instead of adding it, so a mantissa of 111 that
     rounds up drops to 1.0 of its binade; compiled Triton and torch round to nearest even. Written out here as the
@@ -59,7 +59,7 @@ def interpreted_fp8_glu_findings() -> list[str]:
                 ref_codes, ref_scales = fused_glu_fp8.quantize_glu_input_eager(source)
                 if not torch.equal(scales, ref_scales):
                     findings.append(f"{rows}x{width}: {name} scales differ from the torch quantizer")
-                interpreted = _interpreted_codes(source, ref_scales)
+                interpreted = interpreted_e4m3_codes(source, ref_scales)
                 rounding_seen |= not torch.equal(_bits(interpreted), _bits(ref_codes))
                 differing = int((_bits(codes) != _bits(interpreted)).sum())
                 if differing:

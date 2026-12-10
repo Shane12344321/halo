@@ -38,6 +38,7 @@ from halo.kernels.mxfp8_frozen_linear import (
     supports_mxfp8_device,
     to_blocked_scales,
 )
+from tests.common.repo import probe_findings
 
 
 class _StubLoraLinear(nn.Module):
@@ -497,6 +498,22 @@ def test_quantize_mxfp8_triton_matches_eager_on_blackwell(rows: int, k: int) -> 
     finite_rows[1] = False
     finite_rows[2] = False
     assert torch.equal(q_triton[finite_rows].view(torch.uint8), q_eager[finite_rows].view(torch.uint8))
+
+
+_INTERPRETED_MARKER = "MXFP8_QUANTIZE_MISMATCHES:"
+_INTERPRETED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.cpu.kernels.mxfp8_quantize_kernel_reference import interpreted_mxfp8_quantize_findings
+print({_INTERPRETED_MARKER!r} + "|".join(interpreted_mxfp8_quantize_findings()))
+"""
+
+
+def test_the_quantize_kernel_matches_the_eager_form_under_the_interpreter() -> None:
+    """In a fresh process: blocked scales bit for bit with the eager quantizer, padding of partial row tiles and scale
+    atoms included; finite rows' codes bit for bit with the interpreter's own e4m3 conversion; one launch key for every
+    shape."""
+    assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
 
 
 if __name__ == "__main__":
