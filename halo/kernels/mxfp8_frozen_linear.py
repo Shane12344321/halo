@@ -21,6 +21,7 @@ import triton.language as tl
 from safetensors import safe_open
 
 from halo.env import mxfp8_frozen_base_enabled
+from halo.kernels.mxfp4_mm import is_mxfp4_codes, mxfp4_mm, quantize_mxfp4_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -249,6 +250,23 @@ def mxfp8_scaled_mm(
     return torch.mm(a_f, b_f.t()).to(out_dtype)
 
 
+def frozen_dgrad(
+    grad_2d: torch.Tensor, weight_t_q: torch.Tensor, weight_t_scale: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """``grad_2d @ W`` from a frozen linear's transposed copy: MXFP8 through cuBLAS, or MXFP4 through quack when the
+    copy was stored as MXFP4."""
+    if is_mxfp4_codes(weight_t_q):
+        return mxfp4_mm(grad_2d, weight_t_q, weight_t_scale, out_dtype)
+    g_q, g_scale = quantize_mxfp8_blocked(grad_2d)
+    return mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=out_dtype)
+
+
+def _quantize_transposed(w: torch.Tensor, fp4: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """The dgrad copy of ``w``: its transpose quantized to MXFP4 under ``fp4``, else MXFP8."""
+    w_t = w.t().contiguous()
+    return quantize_mxfp4_blocked(w_t) if fp4 else quantize_mxfp8_blocked(w_t)
+
+
 class _Mxfp8FrozenLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -279,8 +297,7 @@ class _Mxfp8FrozenLinearFn(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None, None
         g_2d = grad_out.reshape(-1, ctx.out_features)
-        g_q, g_scale = quantize_mxfp8_blocked(g_2d)
-        d_x = mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=grad_out.dtype)
+        d_x = frozen_dgrad(g_2d, weight_t_q, weight_t_scale, grad_out.dtype)
         return d_x.view(ctx.orig_shape), None, None, None, None, None, None
 
 
@@ -432,13 +449,14 @@ class Mxfp8FrozenLinear(nn.Module):
         *,
         quantize_forward: bool,
         backing: tuple[SafetensorsWeightRef | None, torch.Tensor | None],
+        fp4_dgrad: bool = False,
     ) -> Mxfp8FrozenLinear:
         w = linear.weight
         out_features, in_features = w.shape
         resolved_ref, cpu_weight = backing
         devices = [w.device] if w.is_cuda else []
         with torch.random.fork_rng(devices=devices), torch.no_grad():
-            wt_q, wt_scale = quantize_mxfp8_blocked(w.data.t().contiguous())
+            wt_q, wt_scale = _quantize_transposed(w.data, fp4_dgrad)
             if quantize_forward:
                 w_q, w_scale = quantize_mxfp8_blocked(w.data)
                 weight_bf16 = None
@@ -561,7 +579,7 @@ class Mxfp8FrozenLinear(nn.Module):
         dev = self.weight_t_q.device
         with torch.no_grad():
             w_new = tensor.to(device=dev, dtype=self.orig_dtype)
-            wt_q, wt_scale = quantize_mxfp8_blocked(w_new.t().contiguous())
+            wt_q, wt_scale = _quantize_transposed(w_new, is_mxfp4_codes(self.weight_t_q))
             self._buffers["weight_t_q"] = wt_q
             self._buffers["weight_t_scale"] = wt_scale
             if "weight" in self._parameters and self._parameters["weight"] is not None:
@@ -627,9 +645,11 @@ def apply_mxfp8_frozen_linear(
     quantize_forward: bool,
     min_dim: int = _MIN_MXFP8_DIM,
     weight_ref: SafetensorsWeightRef | None = None,
+    fp4_dgrad: bool = False,
 ) -> bool:
     """Replace a frozen BF16 base ``nn.Linear`` at ``getattr(parent, attr)`` (or its PEFT ``.base_layer``) with
-    :class:`Mxfp8FrozenLinear`. Returns True when converted; idempotent."""
+    :class:`Mxfp8FrozenLinear`, whose dgrad copy is MXFP4 under ``fp4_dgrad``. Returns True when converted;
+    idempotent."""
     target = getattr(parent, attr, None)
     if target is None or isinstance(target, Mxfp8FrozenLinear):
         return False
@@ -643,7 +663,10 @@ def apply_mxfp8_frozen_linear(
         verified_ref = weight_ref if weight_ref is not None and _verify_safetensors_weight_ref(weight_ref, w) else None
         backing = _resolve_lossless_backing(w, verified_ref)
     converted = Mxfp8FrozenLinear._quantized(
-        linear, quantize_forward=backing is not None, backing=backing or (None, None)
+        linear,
+        quantize_forward=backing is not None,
+        backing=backing or (None, None),
+        fp4_dgrad=fp4_dgrad,
     )
     if base is None:
         setattr(parent, attr, converted)
@@ -660,6 +683,7 @@ def apply_mxfp8_projection_set(
     weight_map: dict[str, SafetensorsWeightRef] | None = None,
     quantize_forward: bool = True,
     min_dim: int = _MIN_MXFP8_DIM,
+    fp4_dgrad: bool = False,
 ) -> tuple[int, int]:
     """Convert the named projection attributes on ``parent`` and return ``(converted_fwd, converted_dgrad)``."""
     converted_fwd = 0
@@ -668,7 +692,14 @@ def apply_mxfp8_projection_set(
     for attr in attrs:
         full_name = f"{mod_name}.{attr}" if mod_name else attr
         ref = find_safetensors_weight_ref(wmap, full_name)
-        if apply_mxfp8_frozen_linear(parent, attr, quantize_forward=quantize_forward, min_dim=min_dim, weight_ref=ref):
+        if apply_mxfp8_frozen_linear(
+            parent,
+            attr,
+            quantize_forward=quantize_forward,
+            min_dim=min_dim,
+            weight_ref=ref,
+            fp4_dgrad=fp4_dgrad,
+        ):
             child = getattr(parent, attr)
             base = getattr(child, "base_layer", child)
             if isinstance(base, Mxfp8FrozenLinear) and base.quantize_forward:

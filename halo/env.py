@@ -128,6 +128,14 @@ def mxfp8_frozen_base_enabled() -> bool:
     return env_flag("HALO_MXFP8_FROZEN_BASE", True)
 
 
+def fp4_frozen_dgrad_setting() -> bool | None:
+    """``HALO_FP4_FROZEN_DGRAD`` as set, or None when unset; :func:`halo.kernels.mxfp4_mm.resolve_mxfp4_dgrad` turns
+    unset into "wherever quack's block-scaled GEMM imports"."""
+    if not _is_set(os.environ.get("HALO_FP4_FROZEN_DGRAD")):
+        return None
+    return env_flag("HALO_FP4_FROZEN_DGRAD", True)
+
+
 def cudnn_short_rows_enabled() -> bool:
     """Whether FA4's short causal rows run on cuDNN SDPA (:mod:`halo.models.attention.cudnn_short_rows`)."""
     return env_flag("HALO_CUDNN_SHORT_ROWS", True)

@@ -11,6 +11,7 @@ import triton.language as tl
 
 from halo.kernels.mxfp8_frozen_linear import (
     Mxfp8FrozenLinear,
+    frozen_dgrad,
     mxfp8_scaled_mm,
     quantize_mxfp8_blocked,
 )
@@ -323,8 +324,7 @@ class _FusedMxfp8LoraLinearFn(torch.autograd.Function):
 
         d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x or needs_a) else None
         if needs_x:
-            g_q, g_scale = quantize_mxfp8_blocked(g_2d)
-            d_x = mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=grad_out.dtype)
+            d_x = frozen_dgrad(g_2d, weight_t_q, weight_t_scale, grad_out.dtype)
             _add_dropout_grad_(d_x, torch.mm(d_a_scaled, lora_a), keep, ctx.dropout_scale)
             d_x = d_x.view(ctx.orig_shape)
         else:
@@ -380,8 +380,7 @@ class _FusedMxfp8LoraLinearNoDropFn(torch.autograd.Function):
 
         d_a_scaled = torch.mm(g_2d, lora_b) * scaling if (needs_x or needs_a) else None
         if needs_x:
-            g_q, g_scale = quantize_mxfp8_blocked(g_2d)
-            d_x = mxfp8_scaled_mm(g_q, g_scale, weight_t_q.t(), weight_t_scale, out_dtype=grad_out.dtype)
+            d_x = frozen_dgrad(g_2d, weight_t_q, weight_t_scale, grad_out.dtype)
             d_x.addmm_(d_a_scaled, lora_a)
             d_x = d_x.view(ctx.orig_shape)
         else:
