@@ -46,6 +46,23 @@ def test_budget_preserves_precision_and_prices_the_tape():
     assert resolve(n_tokens=4096, fp8_layers=52) is None
 
 
+def test_spare_capacity_keeps_query_and_gate_in_pairs():
+    cfg = MuseGlimmerTextConfig()
+    total = int(178.36 * 2**30)
+    resolve = functools.partial(resolve_replay_plan, cfg, total_bytes=total, live_bytes=int(49.89 * 2**30))
+    medium = resolve(n_tokens=16384, fp8_layers=40)
+    cached = resolve(n_tokens=16384, fp8_layers=40, cache_qg=True)
+    assert medium.retained_qg == 0 and cached.retained_qg == 52
+    assert cached.payload_bytes == medium.payload_bytes + (13 << 30)
+    assert cached.retained_pairs == medium.retained_pairs and cached.retained_attention == medium.retained_attention
+    limit = total - (12 << 30) - medium.payload_bytes - (3 << 28)
+    for budget, expected in ((limit, 3), (limit + 1, 2)):
+        plan = resolve(n_tokens=16384, fp8_layers=40, cache_qg=True, live_bytes=budget)
+        assert plan.retained_qg == expected
+        assert plan.payload_bytes + budget + (12 << 30) <= total
+    assert resolve(n_tokens=32768, fp8_layers=18, cache_qg=True) == resolve(n_tokens=32768, fp8_layers=18)
+
+
 def test_masks_preserve_the_native_forward():
     bits = torch.arange(-32768, 32768, dtype=torch.int16).view(256, 256)
     x = bits.view(torch.bfloat16)
@@ -215,18 +232,31 @@ def test_fold_keeps_every_mask_packed_and_combines_sibling_gradients(monkeypatch
     assert counts == {False: 52 * 3, True: 52 * 4}
 
 
-@pytest.mark.parametrize("batch,seq,count,tokens", [(1, 13, 5, 0), (2, 9, 6, 0), (1, 7, 52, 16384), (2, 5, 52, 32768)])
-def test_replay_matches_every_gradient_and_removes_projection_calls(monkeypatch, batch, seq, count, tokens):
+@pytest.mark.parametrize(
+    "batch,seq,count,tokens,cache",
+    [
+        (1, 13, 5, 0, False),
+        (2, 9, 6, 0, True),
+        (1, 7, 52, 16384, False),
+        (2, 5, 52, 32768, False),
+        (1, 7, 52, 16384, True),
+    ],
+)
+def test_replay_matches_every_gradient_and_removes_projection_calls(monkeypatch, batch, seq, count, tokens, cache):
     if tokens:
         cfg = MuseGlimmerTextConfig()
         budget = {"n_tokens": tokens, "total_bytes": int(178.36 * 2**30), "live_bytes": 66 * 10**9}
+        if cache:
+            budget["live_bytes"] = int(49.89 * 2**30)
         full, attention_only = muse_glimmer.resolve_sac_layer_counts(
             cfg, num_layers=count, elem_bytes=2, fp8_saved_glu=True, **budget
         )
-        plan = resolve_replay_plan(cfg, fp8_layers=full + attention_only, **budget)
+        plan = resolve_replay_plan(cfg, fp8_layers=full + attention_only, cache_qg=cache, **budget)
+        if cache:
+            assert plan.retained_qg == count
     else:
         full = 0
-        plan = ReplayPlan(2, 3, frozenset(range(count - 1, -1, -4)), 0)
+        plan = ReplayPlan(2, 3, frozenset(range(count - 1, -1, -4)), 0, retained_qg=2 if cache else 0)
     calls = Counter()
     baseline = Counter()
     linear = muse_glimmer.fused_lora_linear
@@ -250,7 +280,7 @@ def test_replay_matches_every_gradient_and_removes_projection_calls(monkeypatch,
     monkeypatch.setattr(lora_linear, "frozen_projection", projection)
     monkeypatch.setattr(muse_replay, "_attend", attention)
     monkeypatch.setattr(muse_glimmer, "fused_lora_linear", separate)
-    compare_replay("cpu", batch, seq, count, plan, full=full)
+    compare_replay("cpu", batch, seq, count, plan, full=full, fold=cache)
     assert baseline[384, 128] == 2 * count - plan.fp8_layers
     assert baseline[512, 128] == 2 * count - full
     assert baseline[128, 256] == 2 * (2 * count - full)
@@ -259,7 +289,7 @@ def test_replay_matches_every_gradient_and_removes_projection_calls(monkeypatch,
     assert calls[512, 128] == count
     assert calls[128, 256] == 2 * count
     assert calls[128, 384] == 2 * (2 * count - plan.retained_pairs)
-    assert calls[128, 512] == 4 * count
+    assert calls[128, 512] == 4 * count - 2 * plan.retained_qg
     assert calls["attention"] == 2 * count - len(plan.retained_attention)
 
 

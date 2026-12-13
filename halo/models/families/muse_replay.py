@@ -37,9 +37,10 @@ class ReplayPlan:
     retained_pairs: int
     retained_attention: frozenset[int]
     payload_bytes: int
+    retained_qg: int = 0
 
 
-def resolve_replay_plan(config, *, n_tokens: int, total_bytes: int, live_bytes: int, fp8_layers: int):
+def resolve_replay_plan(config, *, n_tokens: int, total_bytes: int, live_bytes: int, fp8_layers: int, cache_qg=False):
     """Price saved tensors separately from transient work. Never move the original FP8 backward boundary."""
     layers = config.num_hidden_layers
     if n_tokens <= 0 or not 0 < fp8_layers < layers:
@@ -66,7 +67,10 @@ def resolve_replay_plan(config, *, n_tokens: int, total_bytes: int, live_bytes: 
     per_token += len(keep) * 2 * q
     extra = min(layers - fp8_layers, (capacity - per_token) // (4 * intermediate))
     per_token += extra * 4 * intermediate
-    return ReplayPlan(fp8_layers, fp8_layers + extra, keep, per_token * n_tokens)
+    # Q and the attention gate share the quantized input. Retain both or recompute both.
+    qg = min(layers, (capacity - per_token) // (4 * q)) if cache_qg else 0
+    per_token += qg * 4 * q
+    return ReplayPlan(fp8_layers, fp8_layers + extra, keep, per_token * n_tokens, qg)
 
 
 class _Value:
@@ -160,7 +164,7 @@ def _repeat_window(interface, qk, v):
         return _attend(interface, tuple(z.detach().requires_grad_() for z in qk), v.detach().requires_grad_()).detach()
 
 
-def _attention(saves, layer, parts, x, anchor, positions, interface, retain, fuse, fold):
+def _attention(saves, layer, parts, x, anchor, positions, interface, retain, retain_qg, fuse, fold):
     attn = layer.self_attn
     pre = layer.input_layernorm
     stats = []
@@ -173,16 +177,19 @@ def _attention(saves, layer, parts, x, anchor, positions, interface, retain, fus
     (projected,) = project_lora_group(gated, parts[1], fold=fold, record=[])
 
     normalized = _Value(replay_centered_norm, anchor, pre.weight, stats[0])
-    bare = (attn.gate_proj, None, None, None, 1.0)
-    pair = _Value(_project_pair, normalized, parts[0][1], bare, ranks[1], None)
-    raw, gate_value = _Value(_at, pair, 0), _Value(_at, pair, 1)
+    if retain_qg:
+        raw, gate_value = q.detach(), gate.detach()
+    else:
+        bare = (attn.gate_proj, None, None, None, 1.0)
+        pair = _Value(_project_pair, normalized, parts[0][1], bare, ranks[1], None)
+        raw, gate_value = _Value(_at, pair, 0), _Value(_at, pair, 1)
+        saves.replace(q, raw)
+        saves.replace(gate, gate_value)
     rotated = _Value(_normalize_qk, raw, k.detach(), attn, positions)
     context = out.detach() if retain else _Value(_repeat_window, interface, rotated, v.detach())
     saves.replace(h, normalized)
-    saves.replace(q, raw)
     saves.replace(qk[0], _Value(_at, rotated, 0))
     saves.replace(qk[1], _Value(_at, rotated, 1))
-    saves.replace(gate, gate_value)
     if not retain:
         saves.replace(out, context)
     saves.replace(gated, _Value(fused_sigmoid_mul, context, gate_value))
@@ -237,6 +244,7 @@ class MuseReplay:
                 positions,
                 interface,
                 i in self.plan.retained_attention,
+                remaining <= self.plan.retained_qg,
                 self.fuse,
                 self.fold,
             )

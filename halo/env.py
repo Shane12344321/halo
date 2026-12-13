@@ -143,6 +143,11 @@ def muse_replay_enabled() -> bool:
     return env_flag("HALO_MUSE_REPLAY")
 
 
+def muse_replay_cache_enabled() -> bool:
+    """Use spare replay capacity for BF16 query and attention gate outputs."""
+    return env_flag("HALO_MUSE_REPLAY_CACHE")
+
+
 def fp4_frozen_dgrad_setting() -> bool | None:
     """``HALO_FP4_FROZEN_DGRAD`` as set, or None when unset; :func:`halo.kernels.mxfp4_mm.resolve_mxfp4_dgrad` turns
     unset into "wherever quack's block-scaled GEMM imports"."""

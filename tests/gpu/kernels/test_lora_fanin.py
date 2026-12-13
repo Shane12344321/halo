@@ -107,6 +107,11 @@ def run(ctx) -> dict:
                     "cuda", batch, 256, 5, plan, fuse=fuse, fold=fold, flash=True
                 ),
             )
+    record_check(
+        checks,
+        "cached_query_gate",
+        lambda: compare_replay("cuda", 1, 256, 5, ReplayPlan(2, 3, frozenset({0, 4}), 0, 3), fold=True, flash=True),
+    )
     return {"checks": checks}
 
 

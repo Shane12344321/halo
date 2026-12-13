@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import muse_fanin_enabled, muse_fold_enabled, muse_replay_enabled
+from halo.env import muse_fanin_enabled, muse_fold_enabled, muse_replay_cache_enabled, muse_replay_enabled
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
@@ -1046,6 +1046,7 @@ def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
         total_bytes=budget["total_bytes"],
         live_bytes=budget["live_bytes"],
         fp8_layers=k_total,
+        cache_qg=muse_replay_cache_enabled(),
     )
     if plan is None:
         return None
@@ -1160,10 +1161,11 @@ def _text_model_forward(self, *args, **kwargs):
                 logger.info("Muse replay ineligible for this input or memory budget; using selective checkpointing.")
             else:
                 logger.info(
-                    "Muse replay: %d saved MLP pairs (%d MXFP8), %d attention outputs, %.2f GiB payload.",
+                    "Muse replay: %d saved MLP pairs (%d MXFP8), %d attention outputs, %d Q/gate pairs, %.2f GiB payload.",
                     plan.retained_pairs,
                     plan.fp8_layers,
                     len(plan.retained_attention),
+                    plan.retained_qg,
                     plan.payload_bytes / 2**30,
                 )
         if replay is not None:
