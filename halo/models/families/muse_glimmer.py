@@ -14,13 +14,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.env import muse_fanin_enabled, muse_replay_enabled
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_norm,
+    replay_centered_norm,
 )
 from halo.kernels.chunked_head_loss import fused_head_cross_entropy, warm_fused_head_cross_entropy
-from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.fused_glu_fp8 import (
     FP8_SAVED_BYTES_PER_ELEMENT,
     silu_mul_fp8_saved,
@@ -29,7 +31,16 @@ from halo.kernels.fused_glu_fp8 import (
 )
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lora_linear import fused_lora_linear, fused_sigmoid_mul, warm_lora_linear_kernels
+from halo.kernels.lora_fanin import warm_lora_fanin
+from halo.kernels.lora_linear import (
+    fused_lora_linear,
+    fused_sigmoid_mul,
+    project_lora_group,
+    resolve_lora_group,
+    supports_lora_gate,
+    warm_lora_linear_kernels,
+)
+from halo.kernels.lora_replay import warm_lora_replay
 from halo.kernels.mxfp4_mm import resolve_mxfp4_dgrad, warm_mxfp4_dgrad
 from halo.kernels.mxfp8_frozen_linear import (
     MXFP8_ATTN_PROJECTIONS,
@@ -45,6 +56,7 @@ from halo.kernels.mxfp8_frozen_linear import (
 )
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope, warm_fused_qk_norm_rope
 from halo.models.cuda_graph_backbone import clear_backbone_graph_runner, get_backbone_graph_runner
+from halo.models.families.muse_replay import build_muse_replay, resolve_replay_plan
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_chunked_loss import (
@@ -526,15 +538,21 @@ def _supports_fp8_saved_glu(layers: list[nn.Module], dtype: torch.dtype) -> bool
 
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    x_mxfp8 = None
-    if (
-        x.dtype == torch.bfloat16
-        and _has_quantized_mxfp8_forward(self.gate_proj)
-        and _has_quantized_mxfp8_forward(self.up_proj)
-    ):
-        x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, x.shape[-1]))
-    gate = fused_lora_linear(self.gate_proj, x, x_mxfp8=x_mxfp8)
-    up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
+    parts = None
+    if self.training and x.is_cuda and getattr(self, "_halo_fanin", False):
+        parts = resolve_lora_group((self.gate_proj, self.up_proj), x)
+    if parts is not None:
+        gate, up = project_lora_group(x, parts, fuse=True)
+    else:
+        x_mxfp8 = None
+        if (
+            x.dtype == torch.bfloat16
+            and _has_quantized_mxfp8_forward(self.gate_proj)
+            and _has_quantized_mxfp8_forward(self.up_proj)
+        ):
+            x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, x.shape[-1]))
+        gate = fused_lora_linear(self.gate_proj, x, x_mxfp8=x_mxfp8)
+        up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
     if getattr(self, FP8_SAVED_GLU_ATTR, False):
         activated = silu_mul_fp8_saved(gate, up)
     else:
@@ -574,28 +592,38 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    x_mxfp8 = None
+    group = gate = x_mxfp8 = None
+    fused_qk = _is_fusable_weightless_qk_norm(self.qk_norm)
     if (
-        hidden_states.dtype == torch.bfloat16
-        and _has_quantized_mxfp8_forward(self.q_proj)
-        and _has_quantized_mxfp8_forward(self.gate_proj)
+        self.training
+        and hidden_states.is_cuda
+        and getattr(self, "_halo_fanin", False)
+        and fused_qk
+        and supports_lora_gate(self.gate_proj)
     ):
-        x_mxfp8 = quantize_mxfp8_blocked(hidden_states.reshape(-1, hidden_states.shape[-1]))
-
-    value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
-    if _is_fusable_weightless_qk_norm(self.qk_norm):
-        q_raw = fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape)
-        k_raw = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+        group = resolve_lora_group((self.v_proj, self.q_proj, self.k_proj), hidden_states, attention=True)
+    if group is not None:
+        v, q, k, gate = project_lora_group(hidden_states, group, gate=self.gate_proj, fuse=True)
+    else:
+        if (
+            hidden_states.dtype == torch.bfloat16
+            and _has_quantized_mxfp8_forward(self.q_proj)
+            and _has_quantized_mxfp8_forward(self.gate_proj)
+        ):
+            x_mxfp8 = quantize_mxfp8_blocked(hidden_states.reshape(-1, hidden_states.shape[-1]))
+        v = fused_lora_linear(self.v_proj, hidden_states)
+        q = fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8)
+        k = fused_lora_linear(self.k_proj, hidden_states)
+    value_states = v.view(hidden_shape).transpose(1, 2)
+    q_raw, k_raw = q.view(hidden_shape), k.view(hidden_shape)
+    if fused_qk:
         cos, sin = position_embeddings if position_embeddings is not None else (None, None)
         q_out, k_out = fused_qk_norm_rope(q_raw, k_raw, cos, sin, self.qk_norm.eps, self.qk_scale_factor)
         # Transpose views over contiguous [B, T, H, D] so FA4's transpose(1, 2) is zero-copy contiguous.
         query_states = q_out.transpose(1, 2)
         key_states = k_out.transpose(1, 2)
     else:
-        query_states = (
-            fused_lora_linear(self.q_proj, hidden_states, x_mxfp8=x_mxfp8).view(hidden_shape).transpose(1, 2)
-        )
-        key_states = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states, key_states = q_raw.transpose(1, 2), k_raw.transpose(1, 2)
         query_states = self.qk_norm(query_states) * self.qk_scale_factor
         key_states = self.qk_norm(key_states)
         if position_embeddings is not None:
@@ -619,7 +647,9 @@ def _attention_forward(
     )
 
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = fused_sigmoid_mul(attn_output, fused_lora_linear(self.gate_proj, hidden_states, x_mxfp8=x_mxfp8))
+    if gate is None:
+        gate = fused_lora_linear(self.gate_proj, hidden_states, x_mxfp8=x_mxfp8)
+    attn_output = fused_sigmoid_mul(attn_output, gate)
     attn_output = fused_lora_linear(self.o_proj, attn_output)
     return attn_output, attn_weights
 
@@ -718,6 +748,13 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                 converted_dgrad += dgrad_n
 
     total = converted_fwd + converted_dgrad
+    if total and muse_fanin_enabled():
+        for module in model.modules():
+            if isinstance(
+                module, (modeling_muse_glimmer.MuseGlimmerTextMLP, modeling_muse_glimmer.MuseGlimmerTextAttention)
+            ):
+                module._halo_fanin = True
+        logger.info("Enabled Muse tiled input gradients for eligible rank-64 projection groups.")
     if total > 0:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -794,6 +831,10 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
     for _dtype, device in seen_sigmoid:
         if _dtype == torch.bfloat16 and supports_mxfp8_device(device):
             warm_mxfp8_frozen_linear(device, torch.bfloat16)
+            if muse_fanin_enabled():
+                warm_lora_fanin(device)
+            if muse_replay_enabled():
+                warm_lora_replay(device)
 
 
 def _is_fusable_centered_norm(module: nn.Module) -> bool:
@@ -825,6 +866,25 @@ def _decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
+    replay = getattr(self, "_halo_muse_replay", None)
+    if replay is not None:
+        if attention_mask is not None or cache is not None:
+            raise RuntimeError("Muse replay needs unpadded dense attention without a KV cache.")
+        attn = self.self_attn
+        interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+            attn.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+        )
+        attend = functools.partial(
+            interface,
+            attn,
+            attention_mask=None,
+            dropout=0.0,
+            scaling=attn.scaling,
+            sliding_window=attn.sliding_window,
+            position_ids=position_ids,
+            **kwargs,
+        )
+        return replay.forward(self, hidden_states, position_embeddings, attend)
     residual = hidden_states
 
     if (
@@ -942,6 +1002,62 @@ def resolve_uncheckpointed_layer_count(
     return k_full
 
 
+def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
+    if (
+        model.config._attn_implementation != "flash_attention_4"
+        or not fused_glu_enabled()
+        or (ref.ndim == 3 and not ref.is_contiguous())
+        or kwargs.get("use_cache", model.config.use_cache)
+        or len(args) > 3
+        or kwargs.get("output_hidden_states", model.config.output_hidden_states)
+        or kwargs.get("output_attentions", model.config.output_attentions)
+        or any(kwargs.get(key) is not None for key in ("cu_seq_lens_q", "cu_seq_lens_k", "cache_params"))
+        or not all(_uses_non_reentrant_checkpoint(layer) for layer in layers)
+    ):
+        return None
+    plan = resolve_replay_plan(
+        model.config,
+        n_tokens=budget["n_tokens"],
+        total_bytes=budget["total_bytes"],
+        live_bytes=budget["live_bytes"],
+        fp8_layers=k_total,
+    )
+    if plan is None:
+        return None
+    mask = args[1] if len(args) > 1 else kwargs.get("attention_mask")
+    pos = args[2] if len(args) > 2 else kwargs.get("position_ids")
+    if mask is not None and (
+        not isinstance(mask, torch.Tensor) or mask.shape != ref.shape[:2] or not bool((mask == 1).all())
+    ):
+        return None
+    if pos is not None and (
+        not isinstance(pos, torch.Tensor)
+        or pos.ndim != 2
+        or pos.shape[-1] != ref.shape[1]
+        or not torch.equal(pos, torch.arange(ref.shape[1], device=pos.device, dtype=pos.dtype).expand_as(pos))
+    ):
+        return None
+    for layer in layers:
+        if (
+            not _is_fusable_weightless_qk_norm(layer.self_attn.qk_norm)
+            or not all(
+                _is_fusable_centered_norm(norm) and not norm.weight.requires_grad
+                for norm in (
+                    layer.input_layernorm,
+                    layer.post_attention_layernorm,
+                    layer.pre_feedforward_layernorm,
+                    layer.post_feedforward_layernorm,
+                )
+            )
+            or any(
+                m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+                for m in layer.modules()
+            )
+        ):
+            return None
+    return build_muse_replay(layers, plan, budget["n_tokens"], fuse=getattr(layers[0].mlp, "_halo_fanin", False))
+
+
 @functools.wraps(UPSTREAM_TEXT_MODEL_FORWARD)
 def _text_model_forward(self, *args, **kwargs):
     input_ids = args[0] if args else kwargs.get("input_ids")
@@ -1004,6 +1120,36 @@ def _text_model_forward(self, *args, **kwargs):
     if k_total <= 0:
         return UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
 
+    if fp8_saved_glu and k_total < len(layers) and muse_replay_enabled():
+        replay = _resolve_decoder_replay(self, layers, args, kwargs, ref_tensor, budget, k_total)
+        plan = replay.plan if replay is not None else None
+        if getattr(self, "_halo_last_replay_plan", False) != plan:
+            self._halo_last_replay_plan = plan
+            if plan is None:
+                logger.info("Muse replay ineligible for this input or memory budget; using selective checkpointing.")
+            else:
+                logger.info(
+                    "Muse replay: %d saved MLP pairs (%d MXFP8), %d attention outputs, %.2f GiB payload.",
+                    plan.retained_pairs,
+                    plan.fp8_layers,
+                    len(plan.retained_attention),
+                    plan.payload_bytes / 2**30,
+                )
+        if replay is not None:
+            clear_backbone_graph_runner(self)
+            for layer in layers:
+                layer.gradient_checkpointing = False
+                layer._halo_muse_replay = replay
+            try:
+                out = UPSTREAM_TEXT_MODEL_FORWARD(self, *args, **kwargs)
+                if replay.index != len(layers):
+                    raise RuntimeError("Muse replay did not reach the complete decoder stack.")
+                return out
+            finally:
+                for layer in layers:
+                    del layer._halo_muse_replay
+                    layer.gradient_checkpointing = True
+
     full_layers = layers[len(layers) - k_full :] if k_full > 0 else []
     attn_only_layers = layers[len(layers) - k_total : len(layers) - k_full] if k_attn_only > 0 else []
     for layer in full_layers:
@@ -1062,6 +1208,11 @@ def _warm_muse_glimmer_norms(model: nn.Module) -> None:
         seen.add(key)
         dummy_x = torch.zeros((2, weight.shape[0]), device=weight.device, dtype=weight.dtype, requires_grad=True)
         dummy_r = torch.zeros_like(dummy_x, requires_grad=True)
+        if muse_replay_enabled() and supports_mxfp8_device(weight.device) and weight.numel() % 128 == 0:
+            probe = dummy_x.detach().bfloat16()
+            inv = torch.ones(2, device=weight.device, dtype=torch.float32)
+            for residual in (probe, None):
+                replay_centered_norm(probe, weight, inv, residual)
         for grad_w in (False, True):
             dummy_w = torch.zeros_like(weight, requires_grad=grad_w)
             centered_rms_norm(dummy_x, dummy_w, module.eps).sum().backward()

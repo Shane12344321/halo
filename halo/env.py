@@ -128,6 +128,16 @@ def mxfp8_frozen_base_enabled() -> bool:
     return env_flag("HALO_MXFP8_FROZEN_BASE", True)
 
 
+def muse_fanin_enabled() -> bool:
+    """Fuse the input gradients of the rank-64 projections that share a Muse decoder input."""
+    return env_flag("HALO_MUSE_FANIN")
+
+
+def muse_replay_enabled() -> bool:
+    """Retain projection results and rebuild the residual stream on long Muse LoRA inputs."""
+    return env_flag("HALO_MUSE_REPLAY")
+
+
 def fp4_frozen_dgrad_setting() -> bool | None:
     """``HALO_FP4_FROZEN_DGRAD`` as set, or None when unset; :func:`halo.kernels.mxfp4_mm.resolve_mxfp4_dgrad` turns
     unset into "wherever quack's block-scaled GEMM imports"."""

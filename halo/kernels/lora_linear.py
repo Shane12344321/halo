@@ -9,6 +9,8 @@ import torch.nn as nn
 import triton
 import triton.language as tl
 
+from halo.kernels.lora_fanin import KV_WIDTH, RANK, lora_fanin
+from halo.kernels.lora_replay import pack_lora_mask, restore_lora_mask
 from halo.kernels.mxfp8_frozen_linear import (
     Mxfp8FrozenLinear,
     frozen_dgrad,
@@ -456,6 +458,163 @@ def _extract_vanilla_lora(
     if not (x.dtype == base_dtype == lora_a.weight.dtype == lora_b.weight.dtype):
         return None
     return base, lora_a, lora_b, dropout_mod, float(module.scaling[adapter])
+
+
+def supports_lora_gate(gate):
+    return (
+        _is_mxfp8_base(gate)
+        and gate.quantize_forward
+        and gate.orig_dtype == torch.bfloat16
+        and not gate._backward_hooks
+        and not gate._backward_pre_hooks
+    )
+
+
+def resolve_lora_group(modules, x, *, attention=False):
+    """Return the frozen bases and active adapters for V/Q/K, gate/up, or a single output projection."""
+    if (
+        x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.shape[-1] % 128
+        or not 0 < x.numel() < 2**31
+        or x.numel() // x.shape[-1] >= 2**31 // KV_WIDTH
+    ):
+        return None
+    parts = []
+    for i, module in enumerate(modules):
+        member = _extract_vanilla_lora(module, x)
+        if member is None:
+            return None
+        base, a, b, drop, scale = member
+        if (
+            type(drop) is not nn.Dropout
+            or not drop.training
+            or drop.inplace
+            or not 0 < drop.p < 1
+            or any(m._backward_hooks or m._backward_pre_hooks for m in (module, base, a, b, drop))
+            or a.out_features != RANK
+            or a.in_features != x.shape[-1]
+            or not a.weight.is_contiguous()
+            or not b.weight.is_contiguous()
+            or not (a.weight.requires_grad and b.weight.requires_grad)
+            or (parts and parts[0][3] != drop.p)
+        ):
+            return None
+        if attention and i != 1:
+            if (
+                not isinstance(base, nn.Linear)
+                or base.out_features != KV_WIDTH
+                or base.weight.requires_grad
+                or not base.weight.is_contiguous()
+            ):
+                return None
+        elif not isinstance(base, Mxfp8FrozenLinear) or not base.quantize_forward:
+            return None
+        parts.append((base, a.weight, b.weight, drop.p, scale))
+    return tuple(parts)
+
+
+def frozen_projection(base, x, quantized, s=None, b=None, scale=1.0):
+    """Forward or reconstruction from the saved rank projection, without running dropout again."""
+    if isinstance(base, Mxfp8FrozenLinear):
+        q, scales = quantized
+        out = mxfp8_scaled_mm(q, scales, base.weight_q.t(), base.weight_scale, out_dtype=x.dtype)
+    else:
+        out = torch.mm(x, base.weight.t())
+    if s is not None:
+        out.addmm_(s, b.t(), alpha=scale)
+    return out
+
+
+class _ProjectionGroup(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, bases, scales, p, fuse, record, keep_dropped, *adapters):
+        flat = x.view(-1, x.shape[-1])
+        quantized = quantize_mxfp8_blocked(flat)
+        outputs, saved = [], []
+        for i, base in enumerate(bases):
+            if isinstance(base, Mxfp8FrozenLinear):
+                saved.extend((base.weight_t_q, base.weight_t_scale))
+            else:
+                saved.extend((base.weight, None))
+            if i < len(scales):
+                a, b = adapters[2 * i : 2 * i + 2]
+                xd, keep, _ = _lora_dropout(flat, p)
+                s = torch.mm(xd, a.t())
+                if record is not None:
+                    record.append(s.detach())
+                    keep = pack_lora_mask(keep)
+                    if not keep_dropped:
+                        xd = None
+                saved.extend((a, b, xd, keep, s))
+                out = frozen_projection(base, flat, quantized, s, b, scales[i])
+            else:
+                out = frozen_projection(base, flat, quantized)
+            outputs.append(out.view(*x.shape[:-1], -1))
+        ctx.save_for_backward(*saved, flat if record is not None and not keep_dropped else None)
+        ctx.compact = record is not None
+        ctx.shape, ctx.scales, ctx.drop_scale, ctx.fuse = x.shape, scales, 1.0 / (1.0 - p), fuse
+        ctx.set_materialize_grads(False)
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        n = len(ctx.scales)
+        attention = len(grads) != n
+        fuse = ctx.fuse and ctx.needs_input_grad[0] and all(g is not None for g in grads)
+        saved = ctx.saved_tensors
+        param_grads = [None] * (2 * n)
+        branches = [None] * n
+        bases, kv = [], []
+        dx = None
+        for i in reversed(range(len(grads))):
+            grad = grads[i]
+            if grad is None:
+                continue
+            g = grad.reshape(-1, grad.shape[-1])
+            w, scales = saved[7 * i : 7 * i + 2]
+            if i < n:
+                a, b, xd, keep, s = saved[7 * i + 2 : 7 * i + 7]
+                if ctx.compact:
+                    keep, rebuilt = restore_lora_mask(keep, saved[-1], ctx.drop_scale)
+                    if xd is None:
+                        xd = rebuilt
+                    del rebuilt
+                ds = torch.mm(g, b) * ctx.scales[i]
+                param_grads[2 * i] = torch.mm(ds.t(), xd)
+                del xd
+                param_grads[2 * i + 1] = torch.mm(g.t(), s * ctx.scales[i])
+                if fuse:
+                    branches[i] = (ds, a, keep)
+            if not ctx.needs_input_grad[0]:
+                continue
+            if fuse and scales is None:
+                kv.extend((g.contiguous(), w))
+                continue
+            base_dx = torch.mm(g, w) if scales is None else frozen_dgrad(g, w, scales, g.dtype)
+            if fuse:
+                bases.append(base_dx)
+            else:
+                if i < n:
+                    _add_dropout_grad_(base_dx, torch.mm(ds, a), keep, ctx.drop_scale)
+                dx = base_dx if dx is None else dx + base_dx
+        if fuse:
+            dx = lora_fanin(*bases, branches, ctx.drop_scale, kv if attention else None)
+        return (dx.view(ctx.shape) if dx is not None else None, None, None, None, None, None, None, *param_grads)
+
+
+def project_lora_group(x, parts, *, gate=None, fuse=False, record=None, keep_dropped=False):
+    """Project in the original dropout order. The unadapted attention gate shares Q's MXFP8 input."""
+    bases = tuple(part[0] for part in parts)
+    if gate is not None:
+        if not supports_lora_gate(gate):
+            raise ValueError("The attention gate must be an unhooked MXFP8 frozen linear.")
+        bases += (gate,)
+    params = tuple(param for part in parts for param in part[1:3])
+    scales = tuple(part[4] for part in parts)
+    if fuse and len(parts) != (3 if gate is not None else 2):
+        raise ValueError("Fused gradients require V/Q/K and a gate or an MLP gate/up pair.")
+    return _ProjectionGroup.apply(x, bases, scales, parts[0][3], fuse, record, keep_dropped, *params)
 
 
 def fused_lora_linear(
