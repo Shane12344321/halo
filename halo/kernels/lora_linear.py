@@ -9,7 +9,6 @@ import torch.nn as nn
 import triton
 import triton.language as tl
 
-from halo.kernels.lora_fanin import KV_WIDTH, RANK, lora_fanin
 from halo.kernels.lora_replay import pack_lora_mask, restore_lora_mask
 from halo.kernels.mxfp8_frozen_linear import (
     Mxfp8FrozenLinear,
@@ -23,6 +22,8 @@ from halo.kernels.mxfp8_frozen_linear import (
 _ELEMENTWISE_VEC = 16
 _ELEMENTWISE_BLOCK = 2048
 _ELEMENTWISE_WARPS = 8
+RANK = 64
+KV_WIDTH = 256
 
 
 def _elementwise_launch(n_elements: int) -> tuple[tuple[int], int, int]:
@@ -575,7 +576,7 @@ def frozen_projection(base, x, quantized, s=None, b=None, scale=1.0):
 
 class _ProjectionGroup(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, bases, scales, p, fuse, fold, record, keep_dropped, *adapters):
+    def forward(ctx, x, bases, scales, p, fold, record, keep_dropped, *adapters):
         flat = x.view(-1, x.shape[-1])
         quantized = quantize_mxfp8_blocked(flat)
         outputs, saved = [], []
@@ -601,19 +602,15 @@ class _ProjectionGroup(torch.autograd.Function):
         ctx.save_for_backward(*saved, flat if record is not None and not keep_dropped else None)
         ctx.compact = record is not None
         ctx.fold = fold
-        ctx.shape, ctx.scales, ctx.drop_scale, ctx.fuse = x.shape, scales, 1.0 / (1.0 - p), fuse
+        ctx.shape, ctx.scales, ctx.drop_scale = x.shape, scales, 1.0 / (1.0 - p)
         ctx.set_materialize_grads(False)
         return tuple(outputs)
 
     @staticmethod
     def backward(ctx, *grads):
         n = len(ctx.scales)
-        attention = len(grads) != n
-        fuse = ctx.fuse and ctx.needs_input_grad[0] and all(g is not None for g in grads)
         saved = ctx.saved_tensors
         param_grads = [None] * (2 * n)
-        branches = [None] * n
-        bases, kv = [], []
         dx = None
         for i in reversed(range(len(grads))):
             grad = grads[i]
@@ -632,29 +629,20 @@ class _ProjectionGroup(torch.autograd.Function):
                 param_grads[2 * i] = torch.mm(ds.t(), xd)
                 del xd
                 param_grads[2 * i + 1] = torch.mm(g.t(), s * ctx.scales[i])
-                if fuse:
-                    branches[i] = (ds, a, keep)
             if not ctx.needs_input_grad[0]:
                 continue
-            if fuse and scales is None:
-                kv.extend((g.contiguous(), w))
-                continue
             base_dx = torch.mm(g, w) if scales is None else frozen_dgrad(g, w, scales, g.dtype)
-            if fuse:
-                bases.append(base_dx)
-            elif ctx.fold and i < n:
+            if ctx.fold and i < n:
                 _add_dropout_grad_(base_dx, torch.mm(ds, a), keep, ctx.drop_scale, previous=dx)
                 dx = base_dx
             else:
                 if i < n:
                     _add_dropout_grad_(base_dx, torch.mm(ds, a), keep, ctx.drop_scale)
                 dx = base_dx if dx is None else dx + base_dx
-        if fuse:
-            dx = lora_fanin(*bases, branches, ctx.drop_scale, kv if attention else None)
-        return (dx.view(ctx.shape) if dx is not None else None, None, None, None, None, None, None, None, *param_grads)
+        return (dx.view(ctx.shape) if dx is not None else None, None, None, None, None, None, None, *param_grads)
 
 
-def project_lora_group(x, parts, *, gate=None, fuse=False, fold=False, record=None, keep_dropped=False):
+def project_lora_group(x, parts, *, gate=None, fold=False, record=None, keep_dropped=False):
     """Project in the original dropout order. The unadapted attention gate shares Q's MXFP8 input."""
     bases = tuple(part[0] for part in parts)
     if gate is not None:
@@ -663,11 +651,7 @@ def project_lora_group(x, parts, *, gate=None, fuse=False, fold=False, record=No
         bases += (gate,)
     params = tuple(param for part in parts for param in part[1:3])
     scales = tuple(part[4] for part in parts)
-    if fuse and len(parts) != (3 if gate is not None else 2):
-        raise ValueError("Fused gradients require V/Q/K and a gate or an MLP gate/up pair.")
-    if fold and fuse:
-        raise ValueError("Use either tiled fan-in or folded dropout accumulation, not both.")
-    return _ProjectionGroup.apply(x, bases, scales, parts[0][3], fuse, fold, record, keep_dropped, *params)
+    return _ProjectionGroup.apply(x, bases, scales, parts[0][3], fold, record, keep_dropped, *params)
 
 
 def fused_lora_linear(

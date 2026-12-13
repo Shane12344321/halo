@@ -3,41 +3,13 @@
 
 import torch
 
-from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay, lora_silu_down
+from halo.kernels import centered_rms_norm, lora_linear, lora_replay, lora_silu_down
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.fused_glu_fp8 import silu_mul_fp8_saved
 from halo.kernels.mxfp8_frozen_linear import quantize_mxfp8_blocked
 from halo.models.families.muse_replay import ReplayPlan
 from tests.common.harness import gpu_test_main, record_check, skip_unless_blackwell
 from tests.cpu.models.test_muse_replay import compare_replay
-
-
-def _compare(rows, width):
-    def rand(*shape):
-        return torch.randn(shape, device="cuda", dtype=torch.bfloat16)
-
-    def branch(ds, a, mask, base):
-        return base + torch.ops.aten.native_dropout_backward(ds @ a, mask, 1 / 0.95)
-
-    x, y = rand(rows, width), rand(rows, width)
-    parts = [(rand(rows, 64), rand(64, width), torch.rand_like(x) > 0.05) for _ in range(3)]
-    k, wk, v, wv = rand(rows, 256), rand(256, width), rand(rows, 256), rand(256, width)
-    mlp = branch(*parts[1], x) + branch(*parts[0], y)
-    attn = x + branch(*parts[2], k @ wk) + branch(*parts[1], y) + branch(*parts[0], v @ wv)
-    actual = lora_fanin.lora_fanin(x, y, parts[:2], 1 / 0.95)
-    assert torch.equal(actual, mlp), f"MLP {rows=} {width=}"
-    actual = lora_fanin.lora_fanin(x, y, parts, 1 / 0.95, (k, wk, v, wv))
-    assert torch.equal(actual, attn), f"attention {rows=} {width=}"
-
-
-def test_fanin():
-    torch.manual_seed(23)
-    lora_fanin.warm_lora_fanin(torch.device("cuda"))
-    binaries = lora_fanin._fanin_kernel.device_caches[torch.cuda.current_device()][0]
-    count = len(binaries)
-    for rows, width in ((17, 128), (257, 384), (1024, 6656), (4096, 6656), (16384, 6656), (32768, 6656)):
-        _compare(rows, width)
-    assert len(binaries) == count
 
 
 def test_reconstruction():
@@ -133,19 +105,16 @@ def test_silu_down():
 def run(ctx) -> dict:
     skip_unless_blackwell("Muse frozen MXFP8 projections")
     checks = {}
-    record_check(checks, "ordered_fanin", test_fanin)
     record_check(checks, "dropout_and_norm_reconstruction", test_reconstruction)
     record_check(checks, "folded_gradients", test_fold)
     record_check(checks, "silu_down_values_gradients_and_warmup", test_silu_down)
     plan = ReplayPlan(2, 3, frozenset({0, 4}), 0)
-    for fuse, fold in ((False, False), (True, False), (False, True)):
+    for fold in (False, True):
         for batch in (1, 2):
             record_check(
                 checks,
-                f"decoder_replay_fanin_{fuse}_fold_{fold}_batch_{batch}",
-                lambda fuse=fuse, fold=fold, batch=batch: compare_replay(
-                    "cuda", batch, 256, 5, plan, fuse=fuse, fold=fold, flash=True
-                ),
+                f"decoder_replay_fold_{fold}_batch_{batch}",
+                lambda fold=fold, batch=batch: compare_replay("cuda", batch, 256, 5, plan, fold=fold, flash=True),
             )
     record_check(
         checks,

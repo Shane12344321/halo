@@ -15,11 +15,11 @@ import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import (
-    muse_fanin_enabled,
     muse_fold_enabled,
     muse_replay_cache_enabled,
     muse_replay_enabled,
     muse_silu_down_enabled,
+    muse_silu_down_setting,
 )
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
@@ -37,7 +37,6 @@ from halo.kernels.fused_glu_fp8 import (
 )
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lora_fanin import warm_lora_fanin
 from halo.kernels.lora_linear import (
     fused_lora_linear,
     fused_sigmoid_mul,
@@ -547,11 +546,11 @@ def _supports_fp8_saved_glu(layers: list[nn.Module], dtype: torch.dtype) -> bool
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     parts = None
-    fuse, fold = getattr(self, "_halo_fanin", False), getattr(self, "_halo_fold", False)
-    if self.training and x.is_cuda and (fuse or fold):
+    fold = getattr(self, "_halo_fold", False)
+    if self.training and x.is_cuda and fold:
         parts = resolve_lora_group((self.gate_proj, self.up_proj), x)
     if parts is not None:
-        gate, up = project_lora_group(x, parts, fuse=fuse, fold=fold)
+        gate, up = project_lora_group(x, parts, fold=True)
     else:
         x_mxfp8 = None
         if (
@@ -564,10 +563,11 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
     fp8 = getattr(self, FP8_SAVED_GLU_ATTR, False)
     if self.training and getattr(self, "_halo_silu_down", False):
-        down = resolve_lora_group((self.down_proj,), gate)
-        if down is None or _glu_combine(self) != GluCombine.silu():
+        down = resolve_lora_group((self.down_proj,), gate) if gate.is_cuda else None
+        if down is not None and _glu_combine(self) == GluCombine.silu():
+            return silu_down(gate, up, down[0], fp8=fp8, replay=False)
+        if getattr(self, "_halo_silu_down_strict", False):
             raise RuntimeError("HALO_MUSE_SILU_DOWN needs SwiGLU and a rank-64 MXFP8 down projection with dropout.")
-        return silu_down(gate, up, down[0], fp8=fp8, replay=False)
     if fp8:
         activated = silu_mul_fp8_saved(gate, up)
     else:
@@ -609,11 +609,11 @@ def _attention_forward(
 
     group = gate = x_mxfp8 = None
     fused_qk = _is_fusable_weightless_qk_norm(self.qk_norm)
-    fuse, fold = getattr(self, "_halo_fanin", False), getattr(self, "_halo_fold", False)
-    if self.training and hidden_states.is_cuda and (fuse or fold) and fused_qk and supports_lora_gate(self.gate_proj):
+    fold = getattr(self, "_halo_fold", False)
+    if self.training and hidden_states.is_cuda and fold and fused_qk and supports_lora_gate(self.gate_proj):
         group = resolve_lora_group((self.v_proj, self.q_proj, self.k_proj), hidden_states, attention=True)
     if group is not None:
-        v, q, k, gate = project_lora_group(hidden_states, group, gate=self.gate_proj, fuse=fuse, fold=fold)
+        v, q, k, gate = project_lora_group(hidden_states, group, gate=self.gate_proj, fold=True)
     else:
         if (
             hidden_states.dtype == torch.bfloat16
@@ -758,26 +758,24 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                 converted_dgrad += dgrad_n
 
     total = converted_fwd + converted_dgrad
-    if muse_silu_down_enabled():
+    silu_down_setting = muse_silu_down_setting()
+    if silu_down_setting is not False:
         if not converted_fwd:
-            raise RuntimeError("HALO_MUSE_SILU_DOWN requires MXFP8 forward weights on Blackwell.")
-        for module in model.modules():
-            if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
-                module._halo_silu_down = True
-        logger.info("Enabled Muse SwiGLU down projection fusion.")
-    fuse, fold = muse_fanin_enabled(), muse_fold_enabled()
-    if fuse and fold:
-        raise ValueError("HALO_MUSE_FOLD and HALO_MUSE_FANIN select different backward kernels. Set only one.")
-    if total and (fuse or fold):
+            if silu_down_setting is True:
+                raise RuntimeError("HALO_MUSE_SILU_DOWN requires MXFP8 forward weights on Blackwell.")
+        else:
+            for module in model.modules():
+                if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
+                    module._halo_silu_down = True
+                    module._halo_silu_down_strict = silu_down_setting is True
+            logger.info("Enabled Muse SwiGLU down projection fusion.")
+    if total and muse_fold_enabled():
         for module in model.modules():
             if isinstance(
                 module, (modeling_muse_glimmer.MuseGlimmerTextMLP, modeling_muse_glimmer.MuseGlimmerTextAttention)
             ):
-                module._halo_fanin = fuse
-                module._halo_fold = fold
-        logger.info(
-            "Enabled Muse %s for eligible rank-64 projection groups.", "gradient folding" if fold else "tiled fan-in"
-        )
+                module._halo_fold = True
+        logger.info("Enabled Muse gradient folding for eligible rank-64 projection groups.")
     if total > 0:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -856,8 +854,6 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
             warm_mxfp8_frozen_linear(device, torch.bfloat16)
             if muse_silu_down_enabled():
                 warm_silu_down(device)
-            if muse_fanin_enabled():
-                warm_lora_fanin(device)
             if muse_fold_enabled():
                 warm_lora_fold(device)
             if muse_replay_enabled():
@@ -1049,6 +1045,7 @@ def _supports_replay_segments(ref, kwargs):
 
 
 def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
+    hooks = nn.modules.module
     if (
         model.config._attn_implementation != "flash_attention_4"
         or not fused_glu_enabled()
@@ -1058,6 +1055,10 @@ def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
         or kwargs.get("output_hidden_states", model.config.output_hidden_states)
         or kwargs.get("output_attentions", model.config.output_attentions)
         or kwargs.get("cache_params") is not None
+        or hooks._global_forward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_backward_hooks
+        or hooks._global_backward_pre_hooks
         or not _supports_replay_segments(ref, kwargs)
         or not all(_uses_non_reentrant_checkpoint(layer) for layer in layers)
     ):
@@ -1107,7 +1108,6 @@ def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
         layers,
         plan,
         budget["n_tokens"],
-        fuse=getattr(layers[0].mlp, "_halo_fanin", False),
         fold=getattr(layers[0].mlp, "_halo_fold", False),
     )
 

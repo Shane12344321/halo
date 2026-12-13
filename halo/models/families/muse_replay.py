@@ -16,8 +16,8 @@ from halo.kernels.centered_rms_norm import (
 )
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.fused_glu_fp8 import silu_mul_fp8_saved
-from halo.kernels.lora_fanin import RANK
 from halo.kernels.lora_linear import (
+    RANK,
     frozen_projection,
     fused_sigmoid_mul,
     project_lora_group,
@@ -165,13 +165,13 @@ def _repeat_window(interface, qk, v):
         return _attend(interface, tuple(z.detach().requires_grad_() for z in qk), v.detach().requires_grad_()).detach()
 
 
-def _attention(saves, layer, parts, x, anchor, positions, interface, retain, retain_qg, fuse, fold):
+def _attention(saves, layer, parts, x, anchor, positions, interface, retain, retain_qg, fold):
     attn = layer.self_attn
     pre = layer.input_layernorm
     stats = []
     h = centered_rms_norm(x, pre.weight, pre.eps, stats=stats)
     ranks = []
-    v, q, k, gate = project_lora_group(h, parts[0], gate=attn.gate_proj, fuse=fuse, fold=fold, record=ranks)
+    v, q, k, gate = project_lora_group(h, parts[0], gate=attn.gate_proj, fold=fold, record=ranks)
     qk = _normalize_qk(q, k, attn, positions)
     out = _attend(interface, qk, v)
     gated = fused_sigmoid_mul(out, gate)
@@ -197,9 +197,9 @@ def _attention(saves, layer, parts, x, anchor, positions, interface, retain, ret
     return projected
 
 
-def _mlp(saves, parts, h, normalized, fp8, retain, fuse, fold, fuse_down):
+def _mlp(saves, parts, h, normalized, fp8, retain, fold, fuse_down):
     ranks = []
-    gate, up = project_lora_group(h, parts[2], fuse=fuse, fold=fold, record=ranks)
+    gate, up = project_lora_group(h, parts[2], fold=fold, record=ranks)
     if fuse_down:
         down = silu_down(gate, up, parts[3][0], fp8=fp8, replay=True)
     else:
@@ -223,10 +223,9 @@ def _mlp(saves, parts, h, normalized, fp8, retain, fuse, fold, fuse_down):
 class MuseReplay:
     """A single decoder invocation. Only a bounded chain of detached residual updates crosses layers."""
 
-    def __init__(self, plan, groups, fuse, fold):
+    def __init__(self, plan, groups, fold):
         self.plan = plan
         self.groups = groups
-        self.fuse = fuse
         self.fold = fold
         self.index = 0
         self.anchor = None
@@ -250,7 +249,6 @@ class MuseReplay:
                 interface,
                 i in self.plan.retained_attention,
                 remaining <= self.plan.retained_qg,
-                self.fuse,
                 self.fold,
             )
             post, pre = layer.post_attention_layernorm, layer.pre_feedforward_layernorm
@@ -265,7 +263,6 @@ class MuseReplay:
                 normalized,
                 remaining <= self.plan.fp8_layers,
                 remaining <= self.plan.retained_pairs,
-                self.fuse,
                 self.fold,
                 getattr(layer.mlp, "_halo_silu_down", False),
             )
@@ -282,7 +279,7 @@ class MuseReplay:
         return result
 
 
-def build_muse_replay(layers, plan, n_tokens, *, fuse, fold=False):
+def build_muse_replay(layers, plan, n_tokens, *, fold=False):
     """Check every adapter before disabling any checkpoint. Shape probes have no backing storage."""
     groups = []
     config = layers[0].config
@@ -303,4 +300,4 @@ def build_muse_replay(layers, plan, n_tokens, *, fuse, fold=False):
         if any(group is None for group in parts):
             return None
         groups.append((layer, parts))
-    return MuseReplay(plan, groups, fuse, fold)
+    return MuseReplay(plan, groups, fold)

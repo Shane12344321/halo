@@ -8,7 +8,7 @@ from triton.backends.compiler import BaseBackend, GPUTarget
 from triton.compiler import ASTSource
 from triton.runtime.jit import create_function_from_signature
 
-from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay, lora_silu_down
+from halo.kernels import centered_rms_norm, lora_linear, lora_replay, lora_silu_down
 
 
 def _compile(kernel, constants, *, pointers, scalars, warps=4):
@@ -46,21 +46,6 @@ def _compile(kernel, constants, *, pointers, scalars, warps=4):
         for width in (4096, 6656, 19968):
             assert key(rows, width) == warm, (kernel.__name__, rows, width)
     return asm["ptx"]
-
-
-@pytest.mark.parametrize("attention", [True, False])
-def test_fanin_compiles_once_per_geometry(attention):
-    constants = {"ATTN": attention, "M": lora_fanin._ROWS, "N": lora_fanin._COLS}
-    if not attention:
-        constants.update(dict.fromkeys(("ds2", "a2", "mask2", "dk", "wk", "dv", "wv")))
-    ptx = _compile(
-        lora_fanin._fanin_kernel,
-        constants,
-        pointers={"mask0": "*u8", "mask1": "*u8", "mask2": "*u8"},
-        scalars={"n_rows": "i32", "width_blocks": "i32", "scale": "fp32"},
-        warps=lora_fanin._WARPS,
-    )
-    assert "st.global.v4.b32" in ptx and "ld.global.b16" not in ptx
 
 
 def test_replay_compiles_once_per_output_set():

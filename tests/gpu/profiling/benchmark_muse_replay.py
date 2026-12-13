@@ -74,7 +74,7 @@ def _case(layer, rows, *, replay, fp8, retain, repeats):
         layer.mlp._halo_silu_down = mode == "fused"
         if replay:
             plan = ReplayPlan(int(fp8), int(retain), frozenset({0}), 0, int(retain))
-            tape = build_muse_replay([layer], plan, rows, fuse=False, fold=True)
+            tape = build_muse_replay([layer], plan, rows, fold=True)
             assert tape is not None
             layer._halo_muse_replay = tape
         try:

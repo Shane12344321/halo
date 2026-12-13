@@ -151,7 +151,7 @@ def test_replay_dispatch_rejects_padding_and_restores_checkpointing_on_failure(m
         observed.append([getattr(layer, "_halo_muse_replay", None) for layer in self.layers])
         raise RuntimeError("injected failure")
 
-    monkeypatch.setenv("HALO_MUSE_REPLAY", "1")
+    monkeypatch.delenv("HALO_MUSE_REPLAY", raising=False)
     monkeypatch.setattr(muse_glimmer, "UPSTREAM_TEXT_MODEL_FORWARD", upstream)
     monkeypatch.setattr(muse_glimmer, "get_backbone_graph_runner", lambda _: None)
     monkeypatch.setattr(muse_glimmer, "clear_backbone_graph_runner", lambda _: None)
@@ -165,9 +165,29 @@ def test_replay_dispatch_rejects_padding_and_restores_checkpointing_on_failure(m
         assert all(layer.gradient_checkpointing and not hasattr(layer, "_halo_muse_replay") for layer in layers)
     assert observed[0][0] is not None and len(set(observed[0])) == 1
     assert observed[1] == [None] * len(layers)
+    monkeypatch.setenv("HALO_MUSE_REPLAY", "0")
+    mask[1, -1] = 1
+    with pytest.raises(RuntimeError, match="injected failure"):
+        muse_glimmer._text_model_forward(model, ids, attention_mask=mask, use_cache=False)
+    assert observed[2] == [None] * len(layers)
 
 
-def compare_replay(device, batch, seq, count, plan, *, fuse=False, fold=False, flash=False, full=0, fuse_down=False):
+def test_silu_down_default_falls_back_cleanly_while_explicit_raises():
+    layer = _layers(1, "cpu")[0]
+    mlp = layer.mlp
+    mlp._halo_silu_down = True
+    mlp._halo_silu_down_strict = False
+    mlp.act_fn = nn.GELU()
+    mlp._halo_glu_combine = None
+    x = torch.randn(1, 4, 128, dtype=torch.bfloat16)
+    out = muse_glimmer._mlp_forward(mlp, x)
+    assert out.shape == x.shape
+    mlp._halo_silu_down_strict = True
+    with pytest.raises(RuntimeError, match="HALO_MUSE_SILU_DOWN"):
+        muse_glimmer._mlp_forward(mlp, x)
+
+
+def compare_replay(device, batch, seq, count, plan, *, fold=False, flash=False, full=0, fuse_down=False):
     torch.manual_seed(23)
     layers = _layers(count, device)
     x = torch.randn(batch, seq, 128, dtype=torch.bfloat16, device=device, requires_grad=True)
@@ -209,7 +229,7 @@ def compare_replay(device, batch, seq, count, plan, *, fuse=False, fold=False, f
     rng.set_rng_state(initial)
     for layer in layers:
         layer.mlp._halo_silu_down = fuse_down
-    replay = build_muse_replay(layers, plan, batch * seq, fuse=fuse, fold=fold)
+    replay = build_muse_replay(layers, plan, batch * seq, fold=fold)
     assert replay is not None
     got, actual, after = run(replay)
     assert replay.index == count and replay.anchor is None

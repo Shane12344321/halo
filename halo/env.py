@@ -128,29 +128,31 @@ def mxfp8_frozen_base_enabled() -> bool:
     return env_flag("HALO_MXFP8_FROZEN_BASE", True)
 
 
-def muse_fanin_enabled() -> bool:
-    """Fuse the input gradients of the rank-64 projections that share a Muse decoder input."""
-    return env_flag("HALO_MUSE_FANIN")
-
-
 def muse_fold_enabled() -> bool:
     """Accumulate Muse branches in the dropout backward pass without replacing the matrix products."""
-    return env_flag("HALO_MUSE_FOLD")
+    return env_flag("HALO_MUSE_FOLD", True)
+
+
+def muse_silu_down_setting() -> bool | None:
+    """``HALO_MUSE_SILU_DOWN`` as set, or None when unset (enabled on eligible Blackwell SwiGLU layers)."""
+    if not _is_set(os.environ.get("HALO_MUSE_SILU_DOWN")):
+        return None
+    return env_flag("HALO_MUSE_SILU_DOWN", True)
 
 
 def muse_silu_down_enabled() -> bool:
     """Fuse Muse SwiGLU with the down projection's input preparation and masked gradient."""
-    return env_flag("HALO_MUSE_SILU_DOWN")
+    return muse_silu_down_setting() is not False
 
 
 def muse_replay_enabled() -> bool:
     """Retain projection results and rebuild the residual stream on long Muse LoRA inputs."""
-    return env_flag("HALO_MUSE_REPLAY")
+    return env_flag("HALO_MUSE_REPLAY", True)
 
 
 def muse_replay_cache_enabled() -> bool:
     """Use spare replay capacity for BF16 query and attention gate outputs."""
-    return env_flag("HALO_MUSE_REPLAY_CACHE")
+    return env_flag("HALO_MUSE_REPLAY_CACHE", True)
 
 
 def fp4_frozen_dgrad_setting() -> bool | None:

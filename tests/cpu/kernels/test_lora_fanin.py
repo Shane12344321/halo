@@ -25,23 +25,9 @@ def _projections(attention):
     return model, gate
 
 
-def _reference_fanin(base0, base1, branches, scale, kv=None):
-    def branch(i, base):
-        ds, a, keep = branches[i]
-        return base + torch.ops.aten.native_dropout_backward(ds @ a, keep, scale)
-
-    if kv is None:
-        return branch(1, base0) + branch(0, base1)
-    dk, wk, dv, wv = kv
-    return base0 + branch(2, dk @ wk) + branch(1, base1) + branch(0, dv @ wv)
-
-
 @pytest.mark.parametrize("attention", [True, False])
-@pytest.mark.parametrize(
-    "mode,partial", [("tile", False), ("separate", False), ("tile", True), ("fold", False), ("fold", True)]
-)
-def test_projection_group_matches_autograd(monkeypatch, attention, mode, partial):
-    fuse = mode == "tile"
+@pytest.mark.parametrize("mode,partial", [("separate", False), ("fold", False), ("fold", True)])
+def test_projection_group_matches_autograd(attention, mode, partial):
     torch.manual_seed(43)
     layers, gate = _projections(attention)
     x = torch.randn((2, 17, 128), dtype=torch.bfloat16, requires_grad=True)
@@ -55,17 +41,9 @@ def test_projection_group_matches_autograd(monkeypatch, attention, mode, partial
     upstream = [torch.randn_like(y) for y in ref]
     start = int(partial)
     want = torch.autograd.grad(ref[start:], params, upstream[start:], allow_unused=True)
-    calls = []
-
-    def combine(*args):
-        calls.append(True)
-        return _reference_fanin(*args)
-
-    monkeypatch.setattr(lora_linear, "lora_fanin", combine)
     torch.set_rng_state(state)
-    out = lora_linear.project_lora_group(x, parts, gate=gate, fuse=fuse, fold=mode == "fold")
+    out = lora_linear.project_lora_group(x, parts, gate=gate, fold=mode == "fold")
     got = torch.autograd.grad(out[start:], params, upstream[start:], allow_unused=True)
-    assert len(calls) == int(fuse and not partial)
     assert torch.equal(after, torch.get_rng_state())
     for actual, expected in zip((*out, *got), (*ref, *want), strict=True):
         assert actual is expected if expected is None else torch.equal(actual, expected)
