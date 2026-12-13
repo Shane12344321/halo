@@ -70,11 +70,11 @@ def _case(layer, rows, *, replay, fp8, retain, repeats):
     setattr(layer.mlp, muse_glimmer.FP8_SAVED_GLU_ATTR, fp8)
 
     def step(mode):
-        fold = mode != "base"
-        layer.mlp._halo_fold = layer.self_attn._halo_fold = fold
+        layer.mlp._halo_fold = layer.self_attn._halo_fold = True
+        layer.mlp._halo_silu_down = mode == "fused"
         if replay:
-            plan = ReplayPlan(int(fp8), int(retain), frozenset({0}), 0, int(mode == "cache"))
-            tape = build_muse_replay([layer], plan, rows, fuse=False, fold=fold)
+            plan = ReplayPlan(int(fp8), int(retain), frozenset({0}), 0, int(retain))
+            tape = build_muse_replay([layer], plan, rows, fuse=False, fold=True)
             assert tape is not None
             layer._halo_muse_replay = tape
         try:
@@ -84,9 +84,7 @@ def _case(layer, rows, *, replay, fp8, retain, repeats):
                 del layer._halo_muse_replay
         return (y.detach(), *torch.autograd.grad(y, params, dy))
 
-    modes = ["base", "fold"]
-    if replay and retain:
-        modes.append("cache")
+    modes = ["base", "fused"]
     print(f"{rows=} {replay=} {fp8=} {retain=}", flush=True)
     start = torch.cuda.get_rng_state()
     expected = step("base")

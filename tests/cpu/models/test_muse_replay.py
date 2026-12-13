@@ -167,7 +167,7 @@ def test_replay_dispatch_rejects_padding_and_restores_checkpointing_on_failure(m
     assert observed[1] == [None] * len(layers)
 
 
-def compare_replay(device, batch, seq, count, plan, *, fuse=False, fold=False, flash=False, full=0):
+def compare_replay(device, batch, seq, count, plan, *, fuse=False, fold=False, flash=False, full=0, fuse_down=False):
     torch.manual_seed(23)
     layers = _layers(count, device)
     x = torch.randn(batch, seq, 128, dtype=torch.bfloat16, device=device, requires_grad=True)
@@ -207,6 +207,8 @@ def compare_replay(device, batch, seq, count, plan, *, fuse=False, fold=False, f
     initial = rng.get_rng_state()
     ref, expected, final = run(None)
     rng.set_rng_state(initial)
+    for layer in layers:
+        layer.mlp._halo_silu_down = fuse_down
     replay = build_muse_replay(layers, plan, batch * seq, fuse=fuse, fold=fold)
     assert replay is not None
     got, actual, after = run(replay)

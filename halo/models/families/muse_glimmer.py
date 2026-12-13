@@ -14,7 +14,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import muse_fanin_enabled, muse_fold_enabled, muse_replay_cache_enabled, muse_replay_enabled
+from halo.env import (
+    muse_fanin_enabled,
+    muse_fold_enabled,
+    muse_replay_cache_enabled,
+    muse_replay_enabled,
+    muse_silu_down_enabled,
+)
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
@@ -42,6 +48,7 @@ from halo.kernels.lora_linear import (
     warm_lora_linear_kernels,
 )
 from halo.kernels.lora_replay import warm_lora_replay
+from halo.kernels.lora_silu_down import silu_down, warm_silu_down
 from halo.kernels.mxfp4_mm import resolve_mxfp4_dgrad, warm_mxfp4_dgrad
 from halo.kernels.mxfp8_frozen_linear import (
     MXFP8_ATTN_PROJECTIONS,
@@ -555,7 +562,13 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             x_mxfp8 = quantize_mxfp8_blocked(x.reshape(-1, x.shape[-1]))
         gate = fused_lora_linear(self.gate_proj, x, x_mxfp8=x_mxfp8)
         up = fused_lora_linear(self.up_proj, x, x_mxfp8=x_mxfp8)
-    if getattr(self, FP8_SAVED_GLU_ATTR, False):
+    fp8 = getattr(self, FP8_SAVED_GLU_ATTR, False)
+    if self.training and getattr(self, "_halo_silu_down", False):
+        down = resolve_lora_group((self.down_proj,), gate)
+        if down is None or _glu_combine(self) != GluCombine.silu():
+            raise RuntimeError("HALO_MUSE_SILU_DOWN needs SwiGLU and a rank-64 MXFP8 down projection with dropout.")
+        return silu_down(gate, up, down[0], fp8=fp8, replay=False)
+    if fp8:
         activated = silu_mul_fp8_saved(gate, up)
     else:
         glu = _glu_combine(self)
@@ -745,6 +758,13 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                 converted_dgrad += dgrad_n
 
     total = converted_fwd + converted_dgrad
+    if muse_silu_down_enabled():
+        if not converted_fwd:
+            raise RuntimeError("HALO_MUSE_SILU_DOWN requires MXFP8 forward weights on Blackwell.")
+        for module in model.modules():
+            if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextMLP):
+                module._halo_silu_down = True
+        logger.info("Enabled Muse SwiGLU down projection fusion.")
     fuse, fold = muse_fanin_enabled(), muse_fold_enabled()
     if fuse and fold:
         raise ValueError("HALO_MUSE_FOLD and HALO_MUSE_FANIN select different backward kernels. Set only one.")
@@ -834,6 +854,8 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
     for _dtype, device in seen_sigmoid:
         if _dtype == torch.bfloat16 and supports_mxfp8_device(device):
             warm_mxfp8_frozen_linear(device, torch.bfloat16)
+            if muse_silu_down_enabled():
+                warm_silu_down(device)
             if muse_fanin_enabled():
                 warm_lora_fanin(device)
             if muse_fold_enabled():

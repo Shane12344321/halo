@@ -52,9 +52,11 @@ Halo saves the attention output and MLP down projection results, the native drop
 
 `HALO_MUSE_REPLAY_CACHE=1` uses remaining replay capacity to keep Q and the attention gate together in BF16. Backward recomputes both projections for every layer without a saved pair. This setting has no effect without replay.
 
+`HALO_MUSE_SILU_DOWN=1` quantizes the rounded BF16 SwiGLU output for the frozen down projection as it writes the input for native dropout. Backward combines the masked adapter gradient with the frozen gradient inside the SwiGLU derivative. With replay, BF16 layers reconstruct the dropped input in that pass. Layers with MXFP8 copies still save the exact dropped input.
+
 The logged payload excludes temporary buffers and allocator overhead. If the minimum payload and workspace do not fit the estimate, Halo keeps selective checkpointing. Check the tiled products, mask reconstruction, gradients and kernel warmup on Blackwell with `torchrun --nproc_per_node=1 tests/gpu/kernels/test_lora_fanin.py` before measuring throughput.
 
-Run `python tests/gpu/profiling/benchmark_muse_replay.py` on Blackwell to compare folding and query caching on one full-width sliding-attention layer. The script checks the output, gradients and RNG state before timing forward and backward on synthetic inputs. It does not measure a training step.
+Run `python tests/gpu/profiling/benchmark_muse_replay.py` on Blackwell to compare separate and fused SwiGLU down projections on one full-width sliding-attention layer. The script checks the output, gradients and RNG state before timing forward and backward on synthetic inputs. It does not measure a training step.
 
 ## Rollout engines
 

@@ -3,7 +3,10 @@
 
 import torch
 
-from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay
+from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay, lora_silu_down
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.fused_glu_fp8 import silu_mul_fp8_saved
+from halo.kernels.mxfp8_frozen_linear import quantize_mxfp8_blocked
 from halo.models.families.muse_replay import ReplayPlan
 from tests.common.harness import gpu_test_main, record_check, skip_unless_blackwell
 from tests.cpu.models.test_muse_replay import compare_replay
@@ -90,6 +93,42 @@ def test_fold():
     assert list(map(len, caches)) == counts
 
 
+def test_silu_down():
+    torch.manual_seed(31)
+    state = torch.cuda.get_rng_state()
+    lora_silu_down.warm_silu_down(torch.device("cuda"))
+    assert torch.equal(state, torch.cuda.get_rng_state())
+    kernels = (lora_silu_down._prepare_kernel, lora_silu_down._derivative_kernel)
+    caches = [k.device_caches[torch.cuda.current_device()][0] for k in kernels]
+    counts = list(map(len, caches))
+    for rows, width in ((1, 128), (17, 384), (129, 19968), (4096, 19968)):
+        gate = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        up = torch.randn_like(gate, requires_grad=True)
+        base, delta = torch.randn_like(gate), torch.randn_like(gate)
+        for fp8 in (False, True):
+            glu = silu_mul_fp8_saved if fp8 else GluCombine.silu()
+            y = glu(gate, up)
+            value, quantized, saved = lora_silu_down._prepare(gate.detach(), up.detach(), fp8)
+            assert torch.equal(value.view(torch.int16), y.view(torch.int16))
+            for actual, expected in zip(quantized, quantize_mxfp8_blocked(y.detach()), strict=True):
+                assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+            xd, mask = torch.native_dropout(y.detach(), 0.05, True)
+            scale = 1 / 0.95
+            dout = base.clone()
+            lora_linear._add_dropout_grad_(dout, delta, mask, scale)
+            dg, du = torch.autograd.grad(y, (gate, up), dout)
+            for packed in (False, True):
+                keep = lora_replay.pack_lora_mask(mask) if packed else mask
+                g, u, rebuilt = lora_silu_down._derivatives(saved, base, delta, keep, scale)
+                assert torch.equal(g.view(torch.int16), dg.view(torch.int16))
+                assert torch.equal(u.view(torch.int16), du.view(torch.int16))
+                if packed and not fp8:
+                    assert torch.equal(rebuilt.view(torch.int16), xd.view(torch.int16))
+                else:
+                    assert rebuilt is None
+    assert list(map(len, caches)) == counts
+
+
 @gpu_test_main(exact_world_size=1, prefix="lora_fanin", partial_state=False)
 def run(ctx) -> dict:
     skip_unless_blackwell("Muse frozen MXFP8 projections")
@@ -97,6 +136,7 @@ def run(ctx) -> dict:
     record_check(checks, "ordered_fanin", test_fanin)
     record_check(checks, "dropout_and_norm_reconstruction", test_reconstruction)
     record_check(checks, "folded_gradients", test_fold)
+    record_check(checks, "silu_down_values_gradients_and_warmup", test_silu_down)
     plan = ReplayPlan(2, 3, frozenset({0, 4}), 0)
     for fuse, fold in ((False, False), (True, False), (False, True)):
         for batch in (1, 2):
@@ -112,6 +152,12 @@ def run(ctx) -> dict:
         "cached_query_gate",
         lambda: compare_replay("cuda", 1, 256, 5, ReplayPlan(2, 3, frozenset({0, 4}), 0, 3), fold=True, flash=True),
     )
+    for batch in (1, 2):
+        record_check(
+            checks,
+            f"silu_down_decoder_batch_{batch}",
+            lambda batch=batch: compare_replay("cuda", batch, 256, 5, plan, fold=True, flash=True, fuse_down=True),
+        )
     return {"checks": checks}
 
 

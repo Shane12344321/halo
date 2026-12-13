@@ -24,6 +24,7 @@ from halo.kernels.lora_linear import (
     resolve_lora_group,
     supports_lora_gate,
 )
+from halo.kernels.lora_silu_down import silu_down
 from halo.kernels.mxfp8_frozen_linear import quantize_mxfp8_blocked
 from halo.kernels.qk_norm_rope import fused_qk_norm_rope
 
@@ -196,12 +197,15 @@ def _attention(saves, layer, parts, x, anchor, positions, interface, retain, ret
     return projected
 
 
-def _mlp(saves, parts, h, normalized, fp8, retain, fuse, fold):
+def _mlp(saves, parts, h, normalized, fp8, retain, fuse, fold, fuse_down):
     ranks = []
     gate, up = project_lora_group(h, parts[2], fuse=fuse, fold=fold, record=ranks)
-    glu = GluCombine.silu()
-    activated = silu_mul_fp8_saved(gate, up) if fp8 else glu(gate, up)
-    (down,) = project_lora_group(activated, parts[3], fold=fold, record=[], keep_dropped=fp8)
+    if fuse_down:
+        down = silu_down(gate, up, parts[3][0], fp8=fp8, replay=True)
+    else:
+        glu = GluCombine.silu()
+        activated = silu_mul_fp8_saved(gate, up) if fp8 else glu(gate, up)
+        (down,) = project_lora_group(activated, parts[3], fold=fold, record=[], keep_dropped=fp8)
     saves.replace(h, normalized)
     if not fp8:
         if retain:
@@ -211,7 +215,8 @@ def _mlp(saves, parts, h, normalized, fp8, retain, fuse, fold):
             g, u = _Value(_at, pair, 0), _Value(_at, pair, 1)
             saves.replace(gate, g)
             saves.replace(up, u)
-        saves.replace(activated, _Value(glu, g, u))
+        if not fuse_down:
+            saves.replace(activated, _Value(glu, g, u))
     return down
 
 
@@ -262,6 +267,7 @@ class MuseReplay:
                 remaining <= self.plan.retained_pairs,
                 self.fuse,
                 self.fold,
+                getattr(layer.mlp, "_halo_silu_down", False),
             )
             last = layer.post_feedforward_layernorm
             result = centered_rms_norm_residual_add(down, mid, last.weight, last.eps, stats=stats)

@@ -138,6 +138,11 @@ def muse_fold_enabled() -> bool:
     return env_flag("HALO_MUSE_FOLD")
 
 
+def muse_silu_down_enabled() -> bool:
+    """Fuse Muse SwiGLU with the down projection's input preparation and masked gradient."""
+    return env_flag("HALO_MUSE_SILU_DOWN")
+
+
 def muse_replay_enabled() -> bool:
     """Retain projection results and rebuild the residual stream on long Muse LoRA inputs."""
     return env_flag("HALO_MUSE_REPLAY")

@@ -8,7 +8,7 @@ from triton.backends.compiler import BaseBackend, GPUTarget
 from triton.compiler import ASTSource
 from triton.runtime.jit import create_function_from_signature
 
-from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay
+from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay, lora_silu_down
 
 
 def _compile(kernel, constants, *, pointers, scalars, warps=4):
@@ -25,6 +25,7 @@ def _compile(kernel, constants, *, pointers, scalars, warps=4):
         "*bf16": torch.empty(16, dtype=torch.bfloat16),
         "*u8": torch.empty(16, dtype=torch.uint8),
         "*fp32": torch.empty(16, dtype=torch.float32),
+        "*fp8e4nv": torch.empty(16, dtype=torch.float8_e4m3fn),
     }
 
     def key(rows, width):
@@ -33,6 +34,7 @@ def _compile(kernel, constants, *, pointers, scalars, warps=4):
             "width_blocks": width // 128,
             "size": rows * width // 8,
             "n_vectors": rows * width // 128,
+            "vectors": rows * width // 128,
             "scale": 1 / 0.95,
         }
         fields.update(constants)
@@ -99,6 +101,36 @@ def test_fold_compiles_once_per_output_set(packed, prior):
         warps=lora_linear._ELEMENTWISE_WARPS,
     )
     assert "st.global.v4.b32" in ptx
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_silu_down_compiles_without_length_specialization(fp8):
+    block = {"NB": lora_silu_down._BLOCKS}
+    pointers = {"codes": "*fp8e4nv", "scales": "*u8", "gs": "*u8", "us": "*u8", "mask": "*u8"}
+    if fp8:
+        pointers.update(gq="*fp8e4nv", uq="*fp8e4nv", gate="*fp8e4nv", up="*fp8e4nv")
+    else:
+        block.update(gs=None, us=None)
+    ptx = _compile(
+        lora_silu_down._prepare_kernel,
+        block if fp8 else {**block, "gq": None, "uq": None},
+        pointers={**pointers, "gate": "*bf16", "up": "*bf16"},
+        scalars={"vectors": "i32", "width_blocks": "i32"},
+        warps=lora_silu_down._WARPS,
+    )
+    assert "st.global.v4.b32" in ptx
+    for packed in (False, True):
+        constants = {**block, "PACKED": packed}
+        if fp8 or not packed:
+            constants["dropped"] = None
+        ptx = _compile(
+            lora_silu_down._derivative_kernel,
+            constants,
+            pointers=pointers,
+            scalars={"vectors": "i32", "scale": "fp32"},
+            warps=lora_silu_down._WARPS,
+        )
+        assert "st.global.v4.b32" in ptx
 
 
 if __name__ == "__main__":
