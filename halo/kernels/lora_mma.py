@@ -8,6 +8,52 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from halo.kernels.mxfp4_mm import quantize_mxfp4_blocked
 
 
+@triton.jit(do_not_specialize=["scale", "blocks"])
+def _fold_kernel(base, delta, mask, previous, scale, blocks, PACKED: tl.constexpr, BLOCK: tl.constexpr):
+    # Separate GEMMs keep their native scheduling. Fuse only their consumers.
+    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = pos < blocks * 128
+    x = tl.load(base + pos, valid, 0.0)
+    y = tl.load(delta + pos, valid, 0.0)
+    if PACKED:
+        byte = tl.program_id(0) * (BLOCK // 8) + tl.arange(0, BLOCK // 8)
+        bits = tl.load(mask + byte, byte < blocks * 16, 0)
+        keep = tl.reshape((bits[:, None] >> tl.arange(0, 8)[None, :]) & 1, (BLOCK,))
+    else:
+        keep = tl.load(mask + pos, valid, 0)
+    dropped = tl.where(keep != 0, y.to(tl.float32) * scale, 0.0).to(tl.bfloat16)
+    branch = (x.to(tl.float32) + dropped.to(tl.float32)).to(tl.bfloat16)
+    if previous is not None:
+        prior = tl.load(previous + pos, valid, 0.0)
+        branch = (prior.to(tl.float32) + branch.to(tl.float32)).to(tl.bfloat16)
+    tl.store(base + pos, branch, valid)
+
+
+def fold_dgrad(base, delta, mask, previous, scale):
+    """Overwrite a fresh frozen result, preserving the rounding before adding the prior gradient."""
+    rows, width = base.shape
+    packed = mask.dtype == torch.uint8
+    if (
+        width % 128
+        or not 0 < base.numel() < 2**31
+        or mask.dtype not in (torch.bool, torch.uint8)
+        or mask.shape != (rows, width // 8 if packed else width)
+        or not mask.is_contiguous()
+        or mask.device != base.device
+        or any(
+            x.shape != base.shape or x.dtype != torch.bfloat16 or x.device != base.device or not x.is_contiguous()
+            for x in (base, delta, previous)
+            if x is not None
+        )
+    ):
+        raise ValueError("Expected contiguous BF16 gradients and matching dropout mask.")
+    block = 2048
+    _fold_kernel[(triton.cdiv(base.numel(), block),)](
+        base, delta, mask.view(torch.uint8), previous, scale, base.numel() // 128, packed, block, num_warps=8
+    )
+    return base
+
+
 @triton.jit
 def _scales(desc, tile, step, ROWS: tl.constexpr, BK: tl.constexpr):
     # The quantizer stores 128 rows by four scales in each 512-byte atom.
@@ -49,7 +95,12 @@ def _mixed_dgrad(
     BK: tl.constexpr,
     PACKED: tl.constexpr,
 ):
-    m, n = tl.program_id(0), tl.program_id(1)
+    # Share an eight-tile stripe of the gradient before advancing through the weight.
+    pid = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
+    group = (pid // (8 * (WIDTH // N))) * 8
+    size = tl.minimum(8, tl.num_programs(0) - group)
+    offset = pid % (8 * (WIDTH // N))
+    m, n = group + offset % size, offset // size
     acc = tl.full((128, N), 0.0, tl.float32)
     for step in range(K // BK):
         x = g.load([m * 128, step * (BK // 2)])
@@ -64,12 +115,26 @@ def _mixed_dgrad(
 
 
 @triton.jit(do_not_specialize=["scale"])
-def _kv_dgrad(g, w, ds, a, mask, previous, out, scale, WIDTH: tl.constexpr, N: tl.constexpr, PACKED: tl.constexpr):
-    rows = tl.program_id(0) * 128 + tl.arange(0, 128)
-    cols = tl.program_id(1) * N + tl.arange(0, N)
-    acc = tl.full((128, N), 0.0, tl.float32)
-    for step in range(4):
-        inner = step * 64 + tl.arange(0, 64)
+def _kv_dgrad(
+    g,
+    w,
+    ds,
+    a,
+    mask,
+    previous,
+    out,
+    scale,
+    WIDTH: tl.constexpr,
+    N: tl.constexpr,
+    M: tl.constexpr,
+    BK: tl.constexpr,
+    PACKED: tl.constexpr,
+):
+    rows = tl.program_id(1) * M + tl.arange(0, M)
+    cols = tl.program_id(0) * N + tl.arange(0, N)
+    acc = tl.full((M, N), 0.0, tl.float32)
+    for step in range(256 // BK):
+        inner = step * BK + tl.arange(0, BK)
         x = tl.load(g + rows[:, None] * 256 + inner[None, :])
         weight = tl.load(w + inner[:, None] * WIDTH + cols[None, :])
         acc = tl.dot(x, weight, acc)
@@ -79,13 +144,13 @@ def _kv_dgrad(g, w, ds, a, mask, previous, out, scale, WIDTH: tl.constexpr, N: t
     tl.store(out + offsets, prior.to(tl.float32) + dx.to(tl.float32))
 
 
-def kv_dgrad(g, w, ds, a, mask, previous, scale, *, tile=(64, 4)):
+def kv_dgrad(g, w, ds, a, mask, previous, scale, *, tile=(64, 128, 128, 4)):
     """Accumulate one frozen 256-wide K or V projection and its adapter into the running gradient."""
     rows, width = previous.shape
-    n, warps = tile
+    n, m, bk, warps = tile
     packed = mask.dtype == torch.uint8
     if (
-        rows % 128
+        rows % m
         or width % n
         or w.shape != (256, width)
         or g.shape != (rows, 256)
@@ -99,7 +164,7 @@ def kv_dgrad(g, w, ds, a, mask, previous, scale, *, tile=(64, 4)):
     ):
         raise ValueError("Expected contiguous BF16 K/V tiles, prior gradient and rank-64 adapter with a dropout mask.")
     out = torch.empty_like(previous)
-    _kv_dgrad[(rows // 128, width // n)](
+    _kv_dgrad[(width // n, rows // m)](
         g,
         w,
         ds,
@@ -110,6 +175,8 @@ def kv_dgrad(g, w, ds, a, mask, previous, scale, *, tile=(64, 4)):
         scale,
         width,
         n,
+        m,
+        bk,
         packed,
         num_warps=warps,
         num_stages=2,

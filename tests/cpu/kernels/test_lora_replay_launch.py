@@ -28,7 +28,13 @@ def _compile(kernel, constants, *, pointers, scalars, warps=4):
     }
 
     def key(rows, width):
-        fields = {"n_rows": rows, "width_blocks": width // 128, "size": rows * width // 8, "scale": 1 / 0.95}
+        fields = {
+            "n_rows": rows,
+            "width_blocks": width // 128,
+            "size": rows * width // 8,
+            "blocks": rows * width // 128,
+            "scale": 1 / 0.95,
+        }
         fields.update(constants)
         args = [fields[name] if name in fields else buffers[kind] for name, kind in signature.items()]
         return bind(*args, num_warps=warps)[1]

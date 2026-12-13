@@ -8,24 +8,32 @@ from functools import partial
 import torch
 
 from halo.kernels.lora_linear import _add_dropout_grad_
-from halo.kernels.lora_mma import kv_dgrad, mixed_dgrad
+from halo.kernels.lora_mma import fold_dgrad, kv_dgrad, mixed_dgrad
 from halo.kernels.lora_replay import pack_lora_mask, restore_lora_mask
 from halo.kernels.mxfp4_mm import mxfp4_mm, quantize_mxfp4_blocked
 
 _SCALE = 1 / 0.95
-_DOWN = ((128, 256, 3, 4), (128, 256, 3, 8), (128, 256, 5, 8), (256, 256, 4, 8))
-_KV = ((64, 4), (64, 8), (128, 8))
+_DOWN = ((128, 256, 3, 4), (128, 256, 3, 8), (128, 128, 6, 4), (256, 256, 4, 8))
+_KV = (
+    (64, 128, 64, 4),
+    (64, 128, 128, 4),
+    (64, 128, 256, 4),
+    (64, 64, 64, 2),
+    (64, 64, 128, 2),
+    (32, 128, 64, 4),
+    (128, 128, 128, 8),
+)
 
 
 def _compare(reference, candidates, repeats, label):
     state = torch.cuda.get_rng_state()
     expected = reference()
     graphs = []
-    for index, fn in enumerate((reference, *candidates)):
+    for name, fn in (("reference", reference), *candidates):
         result = fn()
         if not torch.equal(result.view(torch.int16), expected.view(torch.int16)):
             count = (result.view(torch.int16) != expected.view(torch.int16)).sum().item()
-            raise AssertionError(f"{label} path {index}: {count}/{expected.numel()} incorrect BF16 results")
+            raise AssertionError(f"{label} path {name}: {count}/{expected.numel()} incorrect BF16 results")
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
             out = fn()
@@ -50,10 +58,10 @@ def _compare(reference, candidates, repeats, label):
     times = [[a.elapsed_time(b) for a, b in pairs] for pairs in events]
     base = statistics.median(times[0])
     print(f"{label}: exact outputs, graph and RNG, base {base:.4f} ms", flush=True)
-    for fn, values in zip(candidates, times[1:], strict=True):
+    for (name, _), values in zip(candidates, times[1:], strict=True):
         value = statistics.median(values)
         print(
-            f"  {fn.keywords['tile']} {value:.4f} ms [{min(values):.4f}, {max(values):.4f}] "
+            f"  {name} {value:.4f} ms [{min(values):.4f}, {max(values):.4f}] "
             f"{base / value:.3f}x, {base - value:+.4f} ms saved",
             flush=True,
         )
@@ -71,10 +79,14 @@ def _case(rows, *, kv, packed, repeats):
     if kv:
         weight = rand(k, width) * 0.01
         previous = rand(rows, width)
-        candidates = [partial(kv_dgrad, g, weight, ds, a, mask, previous, _SCALE, tile=t) for t in _KV]
+        candidates = [(t, partial(kv_dgrad, g, weight, ds, a, mask, previous, _SCALE, tile=t)) for t in _KV]
     else:
         weight, scales = quantize_mxfp4_blocked(rand(width, k) * 0.01)
-        candidates = [partial(mixed_dgrad, g, weight, scales, ds, a, mask, _SCALE, tile=t) for t in _DOWN]
+        candidates = [(t, partial(mixed_dgrad, g, weight, scales, ds, a, mask, _SCALE, tile=t)) for t in _DOWN]
+
+    def fold():
+        dx = torch.mm(g, weight) if kv else mxfp4_mm(g, weight, scales, g.dtype)
+        return fold_dgrad(dx, torch.mm(ds, a), mask, previous if kv else None, _SCALE)
 
     def reference():
         active = restore_lora_mask(mask, None, _SCALE)[0] if packed else mask
@@ -82,6 +94,8 @@ def _case(rows, *, kv, packed, repeats):
         _add_dropout_grad_(dx, torch.mm(ds, a), active, _SCALE)
         return previous + dx if kv else dx
 
+    if kv or packed:
+        candidates.append(("native+fold", fold))
     _compare(reference, candidates, repeats, f"{rows}x{k}->{width} {packed=}")
 
 
