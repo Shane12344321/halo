@@ -329,7 +329,7 @@ def _centered_rms_norm_backward_impl(
 
 class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, stats) -> torch.Tensor:
         shape = x.shape
         width = shape[-1]
         x2d = _as_rows(x)
@@ -352,6 +352,8 @@ class _CenteredRMSNorm(torch.autograd.Function):
             num_warps=_num_warps(block_size),
         )
         ctx.save_for_backward(x2d, weight_c, inv_rms)
+        if stats is not None:
+            stats.append(inv_rms)
         ctx.shape = shape
         ctx.block_size = block_size
         return y.view(shape)
@@ -362,12 +364,12 @@ class _CenteredRMSNorm(torch.autograd.Function):
         dx, dw = _centered_rms_norm_backward_impl(
             x2d, _as_rows(grad_out), weight, inv_rms, ctx.block_size, ctx.needs_input_grad[1]
         )
-        return dx.view(ctx.shape), dw, None
+        return dx.view(ctx.shape), dw, None, None
 
 
 class _CenteredRMSNormResidualAdd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float, stats) -> torch.Tensor:
         shape = x.shape
         width = shape[-1]
         x2d = _as_rows(x)
@@ -393,6 +395,8 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
             num_warps=_num_warps(block_size),
         )
         ctx.save_for_backward(x2d, weight_c, inv_rms)
+        if stats is not None:
+            stats.append(inv_rms)
         ctx.shape = shape
         ctx.block_size = block_size
         return out.view(shape)
@@ -404,7 +408,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
             x2d, _as_rows(grad_out), weight, inv_rms, ctx.block_size, ctx.needs_input_grad[2]
         )
         d_res = grad_out if ctx.needs_input_grad[1] else None
-        return dx.view(ctx.shape), d_res, dw, None
+        return dx.view(ctx.shape), d_res, dw, None, None
 
 
 class _CenteredRMSNormResidualNorm(torch.autograd.Function):
@@ -417,6 +421,7 @@ class _CenteredRMSNormResidualNorm(torch.autograd.Function):
         eps_post: float,
         w_pre: torch.Tensor,
         eps_pre: float,
+        stats,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         shape = x.shape
         width = shape[-1]
@@ -451,6 +456,8 @@ class _CenteredRMSNormResidualNorm(torch.autograd.Function):
             num_warps=_num_warps(block_size),
         )
         ctx.save_for_backward(x2d, res_mid, w_post_c, w_pre_c, inv_rms_post, inv_rms_pre)
+        if stats is not None:
+            stats.extend((inv_rms_post, inv_rms_pre))
         ctx.shape = shape
         ctx.block_size = block_size
         return res_mid.view(shape), mlp_in.view(shape)
@@ -531,31 +538,35 @@ class _CenteredRMSNormResidualNorm(torch.autograd.Function):
             None,
             dw_pre,
             None,
+            None,
         )
 
 
-def centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float, *, stats=None) -> torch.Tensor:
     calc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
     x_f = x.to(calc_dtype)
-    normed = x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + eps)
+    inv_rms = torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + eps)
+    if stats is not None:
+        stats.append(inv_rms.detach().flatten())
+    normed = x_f * inv_rms
     return (normed * (1.0 + weight.to(calc_dtype))).type_as(x)
 
 
-def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, stats=None) -> torch.Tensor:
     """Gemma-2 centered RMSNorm ``(x / rms(x)) * (1 + weight)`` in fp32, cast once back to ``x.dtype``."""
     if x.numel() > 0 and x.is_cuda and x.dtype != torch.float64 and x.shape[-1] <= _MAX_FUSED_SIZE:
-        return _CenteredRMSNorm.apply(x, weight, eps)
-    return centered_rms_norm_eager(x, weight, eps)
+        return _CenteredRMSNorm.apply(x, weight, eps, stats)
+    return centered_rms_norm_eager(x, weight, eps, stats=stats)
 
 
 def centered_rms_norm_residual_add_eager(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float, *, stats=None
 ) -> torch.Tensor:
-    return residual + centered_rms_norm_eager(x, weight, eps)
+    return residual + centered_rms_norm_eager(x, weight, eps, stats=stats)
 
 
 def centered_rms_norm_residual_add(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float, *, stats=None
 ) -> torch.Tensor:
     """Fused ``residual + centered_rms_norm(x, weight, eps)`` in one pass."""
     if (
@@ -566,8 +577,8 @@ def centered_rms_norm_residual_add(
         and x.shape == residual.shape
         and x.shape[-1] <= _MAX_FUSED_SIZE
     ):
-        return _CenteredRMSNormResidualAdd.apply(x, residual, weight, eps)
-    return centered_rms_norm_residual_add_eager(x, residual, weight, eps)
+        return _CenteredRMSNormResidualAdd.apply(x, residual, weight, eps, stats)
+    return centered_rms_norm_residual_add_eager(x, residual, weight, eps, stats=stats)
 
 
 def centered_rms_norm_residual_norm_eager(
@@ -577,9 +588,11 @@ def centered_rms_norm_residual_norm_eager(
     eps_post: float,
     w_pre: torch.Tensor,
     eps_pre: float,
+    *,
+    stats=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    res_mid = residual + centered_rms_norm_eager(x, w_post, eps_post)
-    return res_mid, centered_rms_norm_eager(res_mid, w_pre, eps_pre)
+    res_mid = residual + centered_rms_norm_eager(x, w_post, eps_post, stats=stats)
+    return res_mid, centered_rms_norm_eager(res_mid, w_pre, eps_pre, stats=stats)
 
 
 def centered_rms_norm_residual_norm(
@@ -589,6 +602,8 @@ def centered_rms_norm_residual_norm(
     eps_post: float,
     w_pre: torch.Tensor,
     eps_pre: float,
+    *,
+    stats=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``res_mid = residual + norm_post(x); mlp_in = norm_pre(res_mid)`` in one pass."""
     if (
@@ -599,5 +614,38 @@ def centered_rms_norm_residual_norm(
         and x.shape == residual.shape
         and x.shape[-1] <= _MAX_FUSED_SIZE
     ):
-        return _CenteredRMSNormResidualNorm.apply(x, residual, w_post, eps_post, w_pre, eps_pre)
-    return centered_rms_norm_residual_norm_eager(x, residual, w_post, eps_post, w_pre, eps_pre)
+        return _CenteredRMSNormResidualNorm.apply(x, residual, w_post, eps_post, w_pre, eps_pre, stats)
+    return centered_rms_norm_residual_norm_eager(x, residual, w_post, eps_post, w_pre, eps_pre, stats=stats)
+
+
+@triton.jit(do_not_specialize=["width_blocks"])
+def _replay_norm_kernel(x, w, inv, residual, out, width_blocks, BLOCK: tl.constexpr):
+    width = width_blocks * 128
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    offset = row * width + col
+    value = tl.load(x + offset, col < width, 0.0).to(tl.float32)
+    weight = tl.load(w + col, col < width, 0.0).to(tl.float32)
+    scale = tl.load(inv + row)
+    # The norm result rounds before the residual addition, even when replaying several layers.
+    y = ((value * scale) * (1.0 + weight)).to(tl.bfloat16)
+    if residual is not None:
+        old = tl.load(residual + offset, col < width, 0.0).to(tl.float32)
+        y = (old + y.to(tl.float32)).to(tl.bfloat16)
+    tl.store(out + offset, y, col < width)
+
+
+def replay_centered_norm(x, weight, inv_rms, residual=None):
+    """Rebuild contiguous BF16 activations from the original inverse RMS without another row reduction."""
+    width = x.shape[-1]
+    if not x.is_cuda:
+        y = ((x.float() * inv_rms.view(*x.shape[:-1], 1)) * (1.0 + weight.float())).to(x.dtype)
+        return y if residual is None else residual + y
+    if width % 128 or not x.is_contiguous() or x.dtype != torch.bfloat16:
+        raise ValueError("Norm replay requires contiguous BF16 rows of a multiple of 128 values.")
+    out = torch.empty_like(x)
+    block = 1024
+    _replay_norm_kernel[(inv_rms.numel(), triton.cdiv(width, block))](
+        x, weight.contiguous(), inv_rms, residual, out, width // 128, block
+    )
+    return out
