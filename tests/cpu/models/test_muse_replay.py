@@ -23,6 +23,7 @@ from halo.kernels.mxfp8_frozen_linear import (
 )
 from halo.models.families import muse_glimmer, muse_replay
 from halo.models.families.muse_replay import ReplayPlan, build_muse_replay, resolve_replay_plan
+from halo.models.segment_markers import single_row_varlen_kwargs
 from tests.common.fake_cuda import CudaLike
 
 
@@ -88,6 +89,29 @@ def _layers(count, device):
     return layers
 
 
+def test_replay_accepts_one_document_markers_but_not_packing():
+    layers = _layers(5, "cpu")
+    model = SimpleNamespace(config=layers[0].config)
+    model.config._attn_implementation = "flash_attention_4"
+    for layer in layers:
+        layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=False)
+    ids = torch.arange(16).unsqueeze(0)
+    markers = single_row_varlen_kwargs({"input_ids": ids})
+    budget = {"n_tokens": ids.numel(), "total_bytes": 32 << 30, "live_bytes": 0}
+
+    def resolve(**changes):
+        kwargs = {"use_cache": False, **markers, **changes}
+        return muse_glimmer._resolve_decoder_replay(model, layers, (), kwargs, ids, budget, 2)
+
+    assert markers and resolve() is not None
+    offsets = torch.tensor([0, 8, 16], dtype=torch.int32)
+    assert resolve(cu_seq_lens_q=offsets, cu_seq_lens_k=offsets, max_length_q=8, max_length_k=8) is None
+    assert resolve(cu_seq_lens_k=torch.tensor([0, 15], dtype=torch.int32)) is None
+    assert resolve(cu_seq_lens_q=None) is None
+    assert resolve(max_length_k=15) is None
+    assert resolve(position_ids=ids % 8) is None
+
+
 def test_replay_dispatch_rejects_padding_and_restores_checkpointing_on_failure(monkeypatch):
     layers = _layers(5, "cpu")
     config = layers[0].config
@@ -136,8 +160,11 @@ def compare_replay(device, batch, seq, count, plan, *, fuse=False, flash=False, 
     params = [x, *(p for p in layers.parameters() if p.requires_grad)]
     assert len(params) == 1 + 14 * count
     rng = torch.cuda if x.is_cuda else torch
+    markers = {}
     if flash:
         layers[0].config._attn_implementation = "flash_attention_4"
+        markers = single_row_varlen_kwargs({"input_ids": torch.zeros(batch, seq, dtype=torch.long)})
+        markers = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in markers.items()}
 
     def run(replay):
         cur = x
@@ -149,7 +176,7 @@ def compare_replay(device, batch, seq, count, plan, *, fuse=False, flash=False, 
             pe = positions if layer.config.layer_rope_theta[i] else None
             forward = functools.partial(muse_glimmer._decoder_layer_forward, layer, position_embeddings=pe)
             if flash:
-                forward = functools.partial(forward, deterministic=True)
+                forward = functools.partial(forward, deterministic=True, **markers)
             if replay is not None:
                 layer._halo_muse_replay = replay
                 cur = forward(cur)

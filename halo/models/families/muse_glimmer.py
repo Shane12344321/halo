@@ -1002,6 +1002,25 @@ def resolve_uncheckpointed_layer_count(
     return k_full
 
 
+def _supports_replay_segments(ref, kwargs):
+    """The collator also supplies FA4 offsets for one unpadded document. Forward them unchanged."""
+    q, k = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_k")
+    if q is None and k is None:
+        return True
+    batch, length = ref.shape[:2]
+    if batch != 1 or kwargs.get("max_length_q") != length or kwargs.get("max_length_k") != length:
+        return False
+    return all(
+        isinstance(offsets, torch.Tensor)
+        and offsets.dtype == torch.int32
+        and offsets.device == ref.device
+        and offsets.shape == (2,)
+        and offsets.is_contiguous()
+        and offsets.tolist() == [0, length]
+        for offsets in (q, k)
+    )
+
+
 def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
     if (
         model.config._attn_implementation != "flash_attention_4"
@@ -1011,7 +1030,8 @@ def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
         or len(args) > 3
         or kwargs.get("output_hidden_states", model.config.output_hidden_states)
         or kwargs.get("output_attentions", model.config.output_attentions)
-        or any(kwargs.get(key) is not None for key in ("cu_seq_lens_q", "cu_seq_lens_k", "cache_params"))
+        or kwargs.get("cache_params") is not None
+        or not _supports_replay_segments(ref, kwargs)
         or not all(_uses_non_reentrant_checkpoint(layer) for layer in layers)
     ):
         return None

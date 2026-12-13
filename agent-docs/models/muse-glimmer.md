@@ -44,7 +44,9 @@ Both switches default to off. Set either or both before loading the model on one
 
 `HALO_MUSE_FANIN=1` combines input gradients for V/Q/K and the attention gate, and separately for the MLP gate and up projections. Each tile computes the narrow products and adds the branches in backward order. The large frozen matrix products still use the configured MXFP8 or MXFP4 path.
 
-`HALO_MUSE_REPLAY=1` applies to unpadded FA4 training without a KV cache when non-reentrant checkpointing would repeat some MLPs. Halo saves the attention output and MLP down projection results, the native dropout masks as bits, and one residual every four layers. Backward repeats the rounded additions from that residual. It recomputes Q and the attention gate. The memory budget determines which attention outputs and BF16 gate/up pairs it also recomputes. The layers that save MXFP8 copies for SwiGLU backward keep their exact dropped down inputs.
+`HALO_MUSE_REPLAY=1` applies to unpadded FA4 training without a KV cache when non-reentrant checkpointing would repeat some MLPs. Replay passes the collator's single-document offsets to FA4 unchanged. Rows with multiple documents keep selective checkpointing.
+
+Halo saves the attention output and MLP down projection results, the native dropout masks as bits, and one residual every four layers. Backward repeats the rounded additions from that residual. It recomputes Q and the attention gate. The memory budget determines which attention outputs and BF16 gate/up pairs it also recomputes. The layers that save MXFP8 copies for SwiGLU backward keep their exact dropped down inputs.
 
 The logged payload excludes temporary buffers and allocator overhead. If the minimum payload and workspace do not fit the estimate, Halo keeps selective checkpointing. Check the tiled products, mask reconstruction, gradients and kernel warmup on Blackwell with `torchrun --nproc_per_node=1 tests/gpu/kernels/test_lora_fanin.py` before measuring throughput.
 

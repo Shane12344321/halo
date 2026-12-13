@@ -72,11 +72,12 @@ def run(ctx) -> dict:
     record_check(checks, "dropout_and_norm_reconstruction", test_reconstruction)
     plan = ReplayPlan(2, 3, frozenset({0, 4}), 0)
     for fuse in (False, True):
-        record_check(
-            checks,
-            f"decoder_replay_fanin_{fuse}",
-            lambda fuse=fuse: compare_replay("cuda", 2, 256, 5, plan, fuse=fuse, flash=True),
-        )
+        for batch in (1, 2):
+            record_check(
+                checks,
+                f"decoder_replay_fanin_{fuse}_batch_{batch}",
+                lambda fuse=fuse, batch=batch: compare_replay("cuda", batch, 256, 5, plan, fuse=fuse, flash=True),
+            )
     return {"checks": checks}
 
 
