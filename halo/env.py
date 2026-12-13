@@ -133,6 +133,11 @@ def muse_fanin_enabled() -> bool:
     return env_flag("HALO_MUSE_FANIN")
 
 
+def muse_fold_enabled() -> bool:
+    """Accumulate Muse branches in the dropout backward pass without replacing the matrix products."""
+    return env_flag("HALO_MUSE_FOLD")
+
+
 def muse_replay_enabled() -> bool:
     """Retain projection results and rebuild the residual stream on long Muse LoRA inputs."""
     return env_flag("HALO_MUSE_REPLAY")

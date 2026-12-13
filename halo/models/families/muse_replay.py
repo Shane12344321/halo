@@ -160,17 +160,17 @@ def _repeat_window(interface, qk, v):
         return _attend(interface, tuple(z.detach().requires_grad_() for z in qk), v.detach().requires_grad_()).detach()
 
 
-def _attention(saves, layer, parts, x, anchor, positions, interface, retain, fuse):
+def _attention(saves, layer, parts, x, anchor, positions, interface, retain, fuse, fold):
     attn = layer.self_attn
     pre = layer.input_layernorm
     stats = []
     h = centered_rms_norm(x, pre.weight, pre.eps, stats=stats)
     ranks = []
-    v, q, k, gate = project_lora_group(h, parts[0], gate=attn.gate_proj, fuse=fuse, record=ranks)
+    v, q, k, gate = project_lora_group(h, parts[0], gate=attn.gate_proj, fuse=fuse, fold=fold, record=ranks)
     qk = _normalize_qk(q, k, attn, positions)
     out = _attend(interface, qk, v)
     gated = fused_sigmoid_mul(out, gate)
-    (projected,) = project_lora_group(gated, parts[1], record=[])
+    (projected,) = project_lora_group(gated, parts[1], fold=fold, record=[])
 
     normalized = _Value(replay_centered_norm, anchor, pre.weight, stats[0])
     bare = (attn.gate_proj, None, None, None, 1.0)
@@ -189,12 +189,12 @@ def _attention(saves, layer, parts, x, anchor, positions, interface, retain, fus
     return projected
 
 
-def _mlp(saves, parts, h, normalized, fp8, retain, fuse):
+def _mlp(saves, parts, h, normalized, fp8, retain, fuse, fold):
     ranks = []
-    gate, up = project_lora_group(h, parts[2], fuse=fuse, record=ranks)
+    gate, up = project_lora_group(h, parts[2], fuse=fuse, fold=fold, record=ranks)
     glu = GluCombine.silu()
     activated = silu_mul_fp8_saved(gate, up) if fp8 else glu(gate, up)
-    (down,) = project_lora_group(activated, parts[3], record=[], keep_dropped=fp8)
+    (down,) = project_lora_group(activated, parts[3], fold=fold, record=[], keep_dropped=fp8)
     saves.replace(h, normalized)
     if not fp8:
         if retain:
@@ -211,10 +211,11 @@ def _mlp(saves, parts, h, normalized, fp8, retain, fuse):
 class MuseReplay:
     """A single decoder invocation. Only a bounded chain of detached residual updates crosses layers."""
 
-    def __init__(self, plan, groups, fuse):
+    def __init__(self, plan, groups, fuse, fold):
         self.plan = plan
         self.groups = groups
         self.fuse = fuse
+        self.fold = fold
         self.index = 0
         self.anchor = None
 
@@ -228,7 +229,16 @@ class MuseReplay:
         saves = _Saves()
         with torch.autograd.graph.saved_tensors_hooks(saves.pack, _Slot.unpack):
             o = _attention(
-                saves, layer, parts, x, anchor, positions, interface, i in self.plan.retained_attention, self.fuse
+                saves,
+                layer,
+                parts,
+                x,
+                anchor,
+                positions,
+                interface,
+                i in self.plan.retained_attention,
+                self.fuse,
+                self.fold,
             )
             post, pre = layer.post_attention_layernorm, layer.pre_feedforward_layernorm
             stats = []
@@ -243,6 +253,7 @@ class MuseReplay:
                 remaining <= self.plan.fp8_layers,
                 remaining <= self.plan.retained_pairs,
                 self.fuse,
+                self.fold,
             )
             last = layer.post_feedforward_layernorm
             result = centered_rms_norm_residual_add(down, mid, last.weight, last.eps, stats=stats)
@@ -257,7 +268,7 @@ class MuseReplay:
         return result
 
 
-def build_muse_replay(layers, plan, n_tokens, *, fuse):
+def build_muse_replay(layers, plan, n_tokens, *, fuse, fold=False):
     """Check every adapter before disabling any checkpoint. Shape probes have no backing storage."""
     groups = []
     config = layers[0].config
@@ -278,4 +289,4 @@ def build_muse_replay(layers, plan, n_tokens, *, fuse):
         if any(group is None for group in parts):
             return None
         groups.append((layer, parts))
-    return MuseReplay(plan, groups, fuse)
+    return MuseReplay(plan, groups, fuse, fold)

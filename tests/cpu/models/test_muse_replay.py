@@ -150,7 +150,7 @@ def test_replay_dispatch_rejects_padding_and_restores_checkpointing_on_failure(m
     assert observed[1] == [None] * len(layers)
 
 
-def compare_replay(device, batch, seq, count, plan, *, fuse=False, flash=False, full=0):
+def compare_replay(device, batch, seq, count, plan, *, fuse=False, fold=False, flash=False, full=0):
     torch.manual_seed(23)
     layers = _layers(count, device)
     x = torch.randn(batch, seq, 128, dtype=torch.bfloat16, device=device, requires_grad=True)
@@ -190,7 +190,7 @@ def compare_replay(device, batch, seq, count, plan, *, fuse=False, flash=False, 
     initial = rng.get_rng_state()
     ref, expected, final = run(None)
     rng.set_rng_state(initial)
-    replay = build_muse_replay(layers, plan, batch * seq, fuse=fuse)
+    replay = build_muse_replay(layers, plan, batch * seq, fuse=fuse, fold=fold)
     assert replay is not None
     got, actual, after = run(replay)
     assert replay.index == count and replay.anchor is None
@@ -199,6 +199,20 @@ def compare_replay(device, batch, seq, count, plan, *, fuse=False, flash=False, 
     for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
         assert torch.isfinite(a).all()
         assert torch.equal(a, b), f"gradient {i}, unequal elements: {(a != b).sum().item()}"
+
+
+def test_fold_keeps_every_mask_packed_and_combines_sibling_gradients(monkeypatch):
+    add = lora_linear._add_dropout_grad_
+    counts = Counter()
+
+    def trace(dx, delta, mask, scale, *, previous=None):
+        if mask.dtype == torch.uint8:
+            counts[previous is not None] += 1
+        return add(dx, delta, mask, scale, previous=previous)
+
+    monkeypatch.setattr(lora_linear, "_add_dropout_grad_", trace)
+    compare_replay("cpu", 2, 5, 52, ReplayPlan(18, 18, frozenset(range(38)), 0), fold=True)
+    assert counts == {False: 52 * 3, True: 52 * 4}
 
 
 @pytest.mark.parametrize("batch,seq,count,tokens", [(1, 13, 5, 0), (2, 9, 6, 0), (1, 7, 52, 16384), (2, 5, 52, 32768)])

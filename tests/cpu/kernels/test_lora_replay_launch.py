@@ -8,7 +8,7 @@ from triton.backends.compiler import BaseBackend, GPUTarget
 from triton.compiler import ASTSource
 from triton.runtime.jit import create_function_from_signature
 
-from halo.kernels import centered_rms_norm, lora_fanin, lora_replay
+from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay
 
 
 def _compile(kernel, constants, *, pointers, scalars, warps=4):
@@ -32,7 +32,7 @@ def _compile(kernel, constants, *, pointers, scalars, warps=4):
             "n_rows": rows,
             "width_blocks": width // 128,
             "size": rows * width // 8,
-            "blocks": rows * width // 128,
+            "n_vectors": rows * width // 128,
             "scale": 1 / 0.95,
         }
         fields.update(constants)
@@ -65,6 +65,12 @@ def test_replay_compiles_once_per_output_set():
     block = {"BLOCK": lora_replay._BYTES}
     masks = {"mask": "*u8", "packed": "*u8"}
     _compile(lora_replay._pack_kernel, block, pointers=masks, scalars={"size": "i32"})
+    _compile(
+        lora_replay._restore_kernel,
+        {**block, "mask": None},
+        pointers=masks,
+        scalars={"size": "i32", "scale": "fp32"},
+    )
     for optional in (False, True):
         _compile(
             lora_replay._restore_kernel,
@@ -78,6 +84,21 @@ def test_replay_compiles_once_per_output_set():
             pointers={"inv": "*fp32"},
             scalars={"width_blocks": "i32"},
         )
+
+
+@pytest.mark.parametrize("packed,prior", [(False, True), (True, False), (True, True)])
+def test_fold_compiles_once_per_output_set(packed, prior):
+    constants = {"BLOCK": lora_linear._ELEMENTWISE_BLOCK, "VEC": 128, "PACKED": packed}
+    if not prior:
+        constants["previous"] = None
+    ptx = _compile(
+        lora_linear._dropout_grad_add_kernel,
+        constants,
+        pointers={"keep_ptr": "*u8"},
+        scalars={"scale": "fp32", "n_vectors": "i32"},
+        warps=lora_linear._ELEMENTWISE_WARPS,
+    )
+    assert "st.global.v4.b32" in ptx
 
 
 if __name__ == "__main__":

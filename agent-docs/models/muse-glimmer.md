@@ -40,7 +40,9 @@ Reward modelling and classification build `MuseGlimmerForSequenceClassification`
 
 ## Experimental LoRA paths
 
-Both switches default to off. Set either or both before loading the model on one Blackwell GPU. They use the frozen MXFP8 base, one rank-64 BF16 adapter with training dropout, and the recipe's projection targets. Neither path has a verified B200 speedup.
+Set these switches before loading the model on one Blackwell GPU. They default to off and use the frozen MXFP8 base, one rank-64 BF16 adapter with training dropout, and the recipe's projection targets.
+
+`HALO_MUSE_FOLD=1` keeps the existing matrix products and adds each rounded projection gradient to the running input gradient in the dropout backward kernel. With replay, the kernel reads the packed mask directly. Only the adapter weight gradient needs the dropped input. Choose either folding or tiled fan-in, not both.
 
 `HALO_MUSE_FANIN=1` combines input gradients for V/Q/K and the attention gate, and separately for the MLP gate and up projections. Each tile computes the narrow products and adds the branches in backward order. The large frozen matrix products still use the configured MXFP8 or MXFP4 path.
 
@@ -49,8 +51,6 @@ Both switches default to off. Set either or both before loading the model on one
 Halo saves the attention output and MLP down projection results, the native dropout masks as bits, and one residual every four layers. Backward repeats the rounded additions from that residual. It recomputes Q and the attention gate. The memory budget determines which attention outputs and BF16 gate/up pairs it also recomputes. The layers that save MXFP8 copies for SwiGLU backward keep their exact dropped down inputs.
 
 The logged payload excludes temporary buffers and allocator overhead. If the minimum payload and workspace do not fit the estimate, Halo keeps selective checkpointing. Check the tiled products, mask reconstruction, gradients and kernel warmup on Blackwell with `torchrun --nproc_per_node=1 tests/gpu/kernels/test_lora_fanin.py` before measuring throughput.
-
-On SM100, `python scripts/profiling/benchmark_lora_mma.py` compares the separate K, V and down input-gradient operations with a kernel that computes the frozen and rank-64 products in separate accumulators. It checks the BF16 results and RNG state before timing CUDA graphs. The down timings include MXFP4 quantization. The probe uses synthetic inputs and does not measure training throughput.
 
 ## Rollout engines
 

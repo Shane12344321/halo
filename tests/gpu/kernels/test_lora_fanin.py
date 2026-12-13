@@ -3,7 +3,7 @@
 
 import torch
 
-from halo.kernels import centered_rms_norm, lora_fanin, lora_replay
+from halo.kernels import centered_rms_norm, lora_fanin, lora_linear, lora_replay
 from halo.models.families.muse_replay import ReplayPlan
 from tests.common.harness import gpu_test_main, record_check, skip_unless_blackwell
 from tests.cpu.models.test_muse_replay import compare_replay
@@ -64,19 +64,48 @@ def test_reconstruction():
     assert list(map(len, caches)) == counts
 
 
+def test_fold():
+    torch.manual_seed(37)
+    device = torch.device("cuda")
+    lora_linear.warm_lora_linear_kernels(device, torch.bfloat16)
+    lora_linear.warm_lora_fold(device)
+    lora_replay.warm_lora_replay(device, fold=True)
+    kernels = (lora_linear._dropout_grad_add_kernel, lora_replay._restore_kernel)
+    caches = [kernel.device_caches[torch.cuda.current_device()][0] for kernel in kernels]
+    counts = list(map(len, caches))
+    scale = 1 / 0.95
+    for rows, width in ((1, 128), (17, 4096), (4096, 6656), (16384, 19968)):
+        x = torch.randn(rows, width, device=device, dtype=torch.bfloat16)
+        prior, delta = torch.randn_like(x), torch.randn_like(x)
+        dropped, mask = torch.native_dropout(x, 0.05, True)
+        packed = lora_replay.pack_lora_mask(mask)
+        active, restored = lora_replay.restore_lora_mask(packed, x, scale, expand=False)
+        assert active is packed and torch.equal(restored.view(torch.int16), dropped.view(torch.int16))
+        branch = x + torch.ops.aten.native_dropout_backward(delta, mask, scale)
+        for keep, previous in ((mask, prior), (packed, None), (packed, prior)):
+            out = x.clone()
+            lora_linear._add_dropout_grad_(out, delta, keep, scale, previous=previous)
+            expected = branch if previous is None else prior + branch
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert list(map(len, caches)) == counts
+
+
 @gpu_test_main(exact_world_size=1, prefix="lora_fanin", partial_state=False)
 def run(ctx) -> dict:
     skip_unless_blackwell("Muse frozen MXFP8 projections")
     checks = {}
     record_check(checks, "ordered_fanin", test_fanin)
     record_check(checks, "dropout_and_norm_reconstruction", test_reconstruction)
+    record_check(checks, "folded_gradients", test_fold)
     plan = ReplayPlan(2, 3, frozenset({0, 4}), 0)
-    for fuse in (False, True):
+    for fuse, fold in ((False, False), (True, False), (False, True)):
         for batch in (1, 2):
             record_check(
                 checks,
-                f"decoder_replay_fanin_{fuse}_batch_{batch}",
-                lambda fuse=fuse, batch=batch: compare_replay("cuda", batch, 256, 5, plan, fuse=fuse, flash=True),
+                f"decoder_replay_fanin_{fuse}_fold_{fold}_batch_{batch}",
+                lambda fuse=fuse, fold=fold, batch=batch: compare_replay(
+                    "cuda", batch, 256, 5, plan, fuse=fuse, fold=fold, flash=True
+                ),
             )
     return {"checks": checks}
 

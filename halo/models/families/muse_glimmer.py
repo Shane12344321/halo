@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import muse_fanin_enabled, muse_replay_enabled
+from halo.env import muse_fanin_enabled, muse_fold_enabled, muse_replay_enabled
 from halo.kernels.centered_rms_norm import (
     centered_rms_norm,
     centered_rms_norm_residual_add,
@@ -38,6 +38,7 @@ from halo.kernels.lora_linear import (
     project_lora_group,
     resolve_lora_group,
     supports_lora_gate,
+    warm_lora_fold,
     warm_lora_linear_kernels,
 )
 from halo.kernels.lora_replay import warm_lora_replay
@@ -539,10 +540,11 @@ def _supports_fp8_saved_glu(layers: list[nn.Module], dtype: torch.dtype) -> bool
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     parts = None
-    if self.training and x.is_cuda and getattr(self, "_halo_fanin", False):
+    fuse, fold = getattr(self, "_halo_fanin", False), getattr(self, "_halo_fold", False)
+    if self.training and x.is_cuda and (fuse or fold):
         parts = resolve_lora_group((self.gate_proj, self.up_proj), x)
     if parts is not None:
-        gate, up = project_lora_group(x, parts, fuse=True)
+        gate, up = project_lora_group(x, parts, fuse=fuse, fold=fold)
     else:
         x_mxfp8 = None
         if (
@@ -594,16 +596,11 @@ def _attention_forward(
 
     group = gate = x_mxfp8 = None
     fused_qk = _is_fusable_weightless_qk_norm(self.qk_norm)
-    if (
-        self.training
-        and hidden_states.is_cuda
-        and getattr(self, "_halo_fanin", False)
-        and fused_qk
-        and supports_lora_gate(self.gate_proj)
-    ):
+    fuse, fold = getattr(self, "_halo_fanin", False), getattr(self, "_halo_fold", False)
+    if self.training and hidden_states.is_cuda and (fuse or fold) and fused_qk and supports_lora_gate(self.gate_proj):
         group = resolve_lora_group((self.v_proj, self.q_proj, self.k_proj), hidden_states, attention=True)
     if group is not None:
-        v, q, k, gate = project_lora_group(hidden_states, group, gate=self.gate_proj, fuse=True)
+        v, q, k, gate = project_lora_group(hidden_states, group, gate=self.gate_proj, fuse=fuse, fold=fold)
     else:
         if (
             hidden_states.dtype == torch.bfloat16
@@ -748,13 +745,19 @@ def _prepare_muse_glimmer_mxfp8_frozen_linears(model: nn.Module) -> int:
                 converted_dgrad += dgrad_n
 
     total = converted_fwd + converted_dgrad
-    if total and muse_fanin_enabled():
+    fuse, fold = muse_fanin_enabled(), muse_fold_enabled()
+    if fuse and fold:
+        raise ValueError("HALO_MUSE_FOLD and HALO_MUSE_FANIN select different backward kernels. Set only one.")
+    if total and (fuse or fold):
         for module in model.modules():
             if isinstance(
                 module, (modeling_muse_glimmer.MuseGlimmerTextMLP, modeling_muse_glimmer.MuseGlimmerTextAttention)
             ):
-                module._halo_fanin = True
-        logger.info("Enabled Muse tiled input gradients for eligible rank-64 projection groups.")
+                module._halo_fanin = fuse
+                module._halo_fold = fold
+        logger.info(
+            "Enabled Muse %s for eligible rank-64 projection groups.", "gradient folding" if fold else "tiled fan-in"
+        )
     if total > 0:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -833,8 +836,10 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
             warm_mxfp8_frozen_linear(device, torch.bfloat16)
             if muse_fanin_enabled():
                 warm_lora_fanin(device)
+            if muse_fold_enabled():
+                warm_lora_fold(device)
             if muse_replay_enabled():
-                warm_lora_replay(device)
+                warm_lora_replay(device, fold=muse_fold_enabled())
 
 
 def _is_fusable_centered_norm(module: nn.Module) -> bool:
@@ -1075,7 +1080,13 @@ def _resolve_decoder_replay(model, layers, args, kwargs, ref, budget, k_total):
             )
         ):
             return None
-    return build_muse_replay(layers, plan, budget["n_tokens"], fuse=getattr(layers[0].mlp, "_halo_fanin", False))
+    return build_muse_replay(
+        layers,
+        plan,
+        budget["n_tokens"],
+        fuse=getattr(layers[0].mlp, "_halo_fanin", False),
+        fold=getattr(layers[0].mlp, "_halo_fold", False),
+    )
 
 
 @functools.wraps(UPSTREAM_TEXT_MODEL_FORWARD)

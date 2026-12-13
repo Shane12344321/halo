@@ -37,8 +37,11 @@ def _reference_fanin(base0, base1, branches, scale, kv=None):
 
 
 @pytest.mark.parametrize("attention", [True, False])
-@pytest.mark.parametrize("fuse,partial", [(True, False), (False, False), (True, True)])
-def test_projection_group_matches_autograd(monkeypatch, attention, fuse, partial):
+@pytest.mark.parametrize(
+    "mode,partial", [("tile", False), ("separate", False), ("tile", True), ("fold", False), ("fold", True)]
+)
+def test_projection_group_matches_autograd(monkeypatch, attention, mode, partial):
+    fuse = mode == "tile"
     torch.manual_seed(43)
     layers, gate = _projections(attention)
     x = torch.randn((2, 17, 128), dtype=torch.bfloat16, requires_grad=True)
@@ -60,7 +63,7 @@ def test_projection_group_matches_autograd(monkeypatch, attention, fuse, partial
 
     monkeypatch.setattr(lora_linear, "lora_fanin", combine)
     torch.set_rng_state(state)
-    out = lora_linear.project_lora_group(x, parts, gate=gate, fuse=fuse)
+    out = lora_linear.project_lora_group(x, parts, gate=gate, fuse=fuse, fold=mode == "fold")
     got = torch.autograd.grad(out[start:], params, upstream[start:], allow_unused=True)
     assert len(calls) == int(fuse and not partial)
     assert torch.equal(after, torch.get_rng_state())

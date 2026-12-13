@@ -72,46 +72,93 @@ def _sigmoid_mul_bwd_kernel(
     tl.store(dgate_ptr + offs, dgate, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_vectors"])
+@triton.jit(do_not_specialize=["n_vectors", "scale"])
 def _dropout_grad_add_kernel(
     dx_ptr,
     d_x_drop_ptr,
     keep_ptr,
+    previous,
     n_vectors,
     scale,
     VEC: tl.constexpr,
     BLOCK: tl.constexpr,
+    PACKED: tl.constexpr,
 ):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_vectors.to(tl.int64) * VEC
-    keep = tl.load(keep_ptr + offs, mask=mask, other=0) != 0
+    if PACKED or previous is not None:
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_vectors * VEC
+    else:
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_vectors.to(tl.int64) * VEC
+    if PACKED:
+        byte = tl.program_id(0) * (BLOCK // 8) + tl.arange(0, BLOCK // 8)
+        bits = tl.load(keep_ptr + byte, byte < n_vectors * (VEC // 8), 0)
+        keep = tl.reshape((bits[:, None] >> tl.arange(0, 8)[None, :]) & 1, (BLOCK,)) != 0
+    else:
+        keep = tl.load(keep_ptr + offs, mask=mask, other=0) != 0
     d_x_drop = tl.load(d_x_drop_ptr + offs, mask=mask, other=0.0)
     # Rounded to the gradient dtype before the add, as native_dropout_backward's output is.
     d_drop = tl.where(keep, d_x_drop.to(tl.float32) * scale, 0.0).to(d_x_drop.dtype)
     dx = tl.load(dx_ptr + offs, mask=mask, other=0.0)
-    tl.store(dx_ptr + offs, (dx.to(tl.float32) + d_drop.to(tl.float32)).to(dx.dtype), mask=mask)
+    branch = (dx.to(tl.float32) + d_drop.to(tl.float32)).to(dx.dtype)
+    if previous is not None:
+        # Autograd adds a rounded projection gradient to the running sum, not two FP32 contributions.
+        prior = tl.load(previous + offs, mask=mask, other=0.0)
+        branch = (prior.to(tl.float32) + branch.to(tl.float32)).to(dx.dtype)
+    tl.store(dx_ptr + offs, branch, mask=mask)
 
 
-def _add_dropout_grad_(d_x: torch.Tensor, d_x_drop: torch.Tensor, keep: torch.Tensor, scale: float) -> None:
-    """``d_x += native_dropout_backward(d_x_drop, keep, scale)`` in place, in one pass on CUDA; all three are
-    contiguous and of one shape."""
+def _add_dropout_grad_(d_x, d_x_drop, keep, scale: float, *, previous=None) -> None:
+    """Overwrite the fresh frozen dgrad with the masked branch, then add the previous gradient if supplied."""
+    packed = keep.dtype == torch.uint8
+    if (packed or previous is not None) and (
+        d_x.ndim != 2
+        or d_x.shape[1] % 128
+        or not 0 < d_x.numel() < 2**31
+        or keep.shape != (d_x.shape[0], d_x.shape[1] // 8 if packed else d_x.shape[1])
+        or keep.dtype not in (torch.uint8, torch.bool)
+        or keep.device != d_x.device
+        or not keep.is_contiguous()
+        or any(
+            t.shape != d_x.shape or t.dtype != torch.bfloat16 or t.device != d_x.device or not t.is_contiguous()
+            for t in (d_x, d_x_drop, previous)
+            if t is not None
+        )
+    ):
+        raise ValueError("Expected contiguous BF16 projection gradients and matching dropout mask.")
     if not d_x.is_cuda or d_x.dtype == torch.float64:
+        if packed:
+            keep, _ = restore_lora_mask(keep, None, scale)
         d_x.add_(torch.ops.aten.native_dropout_backward(d_x_drop, keep, scale))
+        if previous is not None:
+            torch.add(previous, d_x, out=d_x)
         return
     n_elements = d_x.numel()
     if n_elements == 0:
         return
     grid, n_vectors, vec = _elementwise_launch(n_elements)
+    if packed or previous is not None:
+        n_vectors, vec = n_elements // 128, 128
     _dropout_grad_add_kernel[grid](
         d_x,
         d_x_drop,
         keep.view(torch.uint8),
+        previous,
         n_vectors,
         scale,
         VEC=vec,
         BLOCK=_ELEMENTWISE_BLOCK,
+        PACKED=packed,
         num_warps=_ELEMENTWISE_WARPS,
     )
+
+
+def warm_lora_fold(device: torch.device) -> None:
+    x = torch.zeros((32, 128), dtype=torch.bfloat16, device=device)
+    keep = torch.ones_like(x, dtype=torch.bool)
+    packed = pack_lora_mask(keep)
+    for mask, prior in ((keep, x), (packed, None), (packed, x)):
+        _add_dropout_grad_(torch.zeros_like(x), x, mask, 1 / 0.95, previous=prior)
 
 
 class _FusedSigmoidMulFn(torch.autograd.Function):
@@ -528,7 +575,7 @@ def frozen_projection(base, x, quantized, s=None, b=None, scale=1.0):
 
 class _ProjectionGroup(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, bases, scales, p, fuse, record, keep_dropped, *adapters):
+    def forward(ctx, x, bases, scales, p, fuse, fold, record, keep_dropped, *adapters):
         flat = x.view(-1, x.shape[-1])
         quantized = quantize_mxfp8_blocked(flat)
         outputs, saved = [], []
@@ -553,6 +600,7 @@ class _ProjectionGroup(torch.autograd.Function):
             outputs.append(out.view(*x.shape[:-1], -1))
         ctx.save_for_backward(*saved, flat if record is not None and not keep_dropped else None)
         ctx.compact = record is not None
+        ctx.fold = fold
         ctx.shape, ctx.scales, ctx.drop_scale, ctx.fuse = x.shape, scales, 1.0 / (1.0 - p), fuse
         ctx.set_materialize_grads(False)
         return tuple(outputs)
@@ -576,7 +624,7 @@ class _ProjectionGroup(torch.autograd.Function):
             if i < n:
                 a, b, xd, keep, s = saved[7 * i + 2 : 7 * i + 7]
                 if ctx.compact:
-                    keep, rebuilt = restore_lora_mask(keep, saved[-1], ctx.drop_scale)
+                    keep, rebuilt = restore_lora_mask(keep, saved[-1], ctx.drop_scale, expand=not ctx.fold)
                     if xd is None:
                         xd = rebuilt
                     del rebuilt
@@ -594,16 +642,19 @@ class _ProjectionGroup(torch.autograd.Function):
             base_dx = torch.mm(g, w) if scales is None else frozen_dgrad(g, w, scales, g.dtype)
             if fuse:
                 bases.append(base_dx)
+            elif ctx.fold and i < n:
+                _add_dropout_grad_(base_dx, torch.mm(ds, a), keep, ctx.drop_scale, previous=dx)
+                dx = base_dx
             else:
                 if i < n:
                     _add_dropout_grad_(base_dx, torch.mm(ds, a), keep, ctx.drop_scale)
                 dx = base_dx if dx is None else dx + base_dx
         if fuse:
             dx = lora_fanin(*bases, branches, ctx.drop_scale, kv if attention else None)
-        return (dx.view(ctx.shape) if dx is not None else None, None, None, None, None, None, None, *param_grads)
+        return (dx.view(ctx.shape) if dx is not None else None, None, None, None, None, None, None, None, *param_grads)
 
 
-def project_lora_group(x, parts, *, gate=None, fuse=False, record=None, keep_dropped=False):
+def project_lora_group(x, parts, *, gate=None, fuse=False, fold=False, record=None, keep_dropped=False):
     """Project in the original dropout order. The unadapted attention gate shares Q's MXFP8 input."""
     bases = tuple(part[0] for part in parts)
     if gate is not None:
@@ -614,7 +665,9 @@ def project_lora_group(x, parts, *, gate=None, fuse=False, record=None, keep_dro
     scales = tuple(part[4] for part in parts)
     if fuse and len(parts) != (3 if gate is not None else 2):
         raise ValueError("Fused gradients require V/Q/K and a gate or an MLP gate/up pair.")
-    return _ProjectionGroup.apply(x, bases, scales, parts[0][3], fuse, record, keep_dropped, *params)
+    if fold and fuse:
+        raise ValueError("Use either tiled fan-in or folded dropout accumulation, not both.")
+    return _ProjectionGroup.apply(x, bases, scales, parts[0][3], fuse, fold, record, keep_dropped, *params)
 
 
 def fused_lora_linear(
