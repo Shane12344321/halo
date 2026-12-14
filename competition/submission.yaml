@@ -228,7 +228,8 @@ final_review: true
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/shane12344321/halo-competition-trajectories/resolve/main/opt-meta-trajectories.tar.gz"
 builds_on:
   - "Halo 1.3.0 (whitecircle/halo @ 12fac07e14228bdd873c2dd06283f4f0325bb36f)"
   - "Liger Kernel (liger_kernel.ops.fused_linear_cross_entropy, pre-installed in Halo 1.3.0, called by halo/kernels/chunked_head_loss.py)"
