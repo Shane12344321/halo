@@ -110,7 +110,7 @@ optimization:
   dataset: "HuggingFaceFW/fineweb-edu"
   subset: "sample-10BT"
   dataset_reason: ""
-  post: "https://x.com/shanesarosh/status/2132367181023477946"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
