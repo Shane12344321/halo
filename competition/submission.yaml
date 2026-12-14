@@ -168,7 +168,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "Reference row muse-glimmer-30b-sft-lora-1gpu trains on the chat-templated UltraChat 200k dataset of its shipped SFT recipe, which FineWeb's raw text cannot replace."
-  post: "https://x.com/shanesarosh/status/2132367181023477946"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
