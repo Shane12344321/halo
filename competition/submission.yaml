@@ -28,13 +28,25 @@ track: "opt-meta"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks:
+  - "modal"
+  - "lovable"
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "3.475x single-B200 Muse Glimmer 30B LoRA SFT via residual replay, MXFP8/MXFP4 frozen projections, and in-step memory scheduling"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Accelerates single-GPU Blackwell LoRA SFT of Muse Glimmer 30B by 3.475x geometric mean across all 11 unique
+  points (12 row entries) of muse-glimmer-30b-sft-lora-1gpu (3,791.4 to 13,173.7 tokens/s/GPU) while reducing
+  max-batch peak VRAM from 165.9 GiB to 118.6 GiB at 1k-4k and 159.9 GiB at 8k. Adds only 69 lines across 5
+  existing Halo files (zero edits to trainers, distributed, MoE, or frozen benchmark code) plus modular Triton
+  kernels and runtime planners covering three regimes: short sequences (static 52-layer backbone CUDA Graphs,
+  bucketed cuDNN SDPA <= 2048 tokens, FA_CLC=1, fused Triton sandwich CenteredRMSNorm, QK-Norm+RoPE, and
+  chunked 202k-vocab linear cross-entropy), large batches (in-step RowChunkedLoss micro-batching and two-tier
+  MLP-first selective activation checkpointing), and long sequences (MXFP8 frozen-base GEMMs, FP8-saved SwiGLU,
+  MXFP4 frozen MLP dgrad, residual-tape replay with packed native dropout masks, ordered dropout-backward
+  folding, Q/gate replay caching, and fused SwiGLU-down operand packing).
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +66,11 @@ base_commit: "12fac07e14228bdd873c2dd06283f4f0325bb36f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1"
+  config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"
+  gpus: 1
+  hardware: "B200"
+  minutes: 4
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +80,79 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 3791.4
+  value: 13173.7
+  conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base 12fac07e14228bdd873c2dd06283f4f0325bb36f, gain 3.4746 (+247.46%):
+    the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 61.0/67.3; seq 1k, largest batch that fits (32) 165.9/118.6; seq 2k, batch 1 64.4/84.4;
+    seq 2k, largest batch that fits (16) 165.9/118.6; seq 4k, batch 1 71.2/118.6; seq 4k, largest batch that fits (8) 165.9/118.6;
+    seq 8k, batch 1 84.7/159.9; seq 8k, largest batch that fits (4) 165.9/159.9; seq 16k, batch 1 111.8/167.1; seq 16k, largest
+    batch that fits (2) 165.9/168.5; seq 32k, batch 1 165.9/171.7; seq 32k, largest batch that fits (1) 165.9/171.7. Median
+    seconds from launch to the end of step 1, base/head: seq 1k, batch 1 52.1/65.4; seq 1k, largest batch that fits (32) 58.7/59.1;
+    seq 2k, batch 1 47.7/60.3; seq 2k, largest batch that fits (16) 52.4/59.2; seq 4k, batch 1 48.7/58.7; seq 4k, largest
+    batch that fits (8) 52.4/61.1; seq 8k, batch 1 46.3/57.2; seq 8k, largest batch that fits (4) 53.5/59.8; seq 16k, batch
+    1 48.4/57.4; seq 16k, largest batch that fits (2) 54.0/58.6; seq 32k, batch 1 53.9/60.2; seq 32k, largest batch that fits
+    (1) 53.9/60.2. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 54.2/68.2; seq
+    1k, largest batch that fits (32) 90.5/72.3; seq 2k, batch 1 49.8/64.1; seq 2k, largest batch that fits (16) 84.6/71.8;
+    seq 4k, batch 1 52.7/63.6; seq 4k, largest batch that fits (8) 84.5/75.7; seq 8k, batch 1 54.1/59.6; seq 8k, largest batch
+    that fits (4) 85.9/69.6; seq 16k, batch 1 64.0/62.3; seq 16k, largest batch that fits (2) 85.7/68.4; seq 32k, batch 1
+    87.5/71.8; seq 32k, largest batch that fits (1) 87.5/71.8. Step-1 gradient norm, the base''s median and range and the
+    head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (32) 1.0
+    (1.0 to 1.0)/1.0; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (16) 1.5 (1.5 to 1.5)/1.4; seq
+    4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch that fits (8) 0.9 (0.9 to 0.9)/1.4; seq 8k, batch 1 0.9 (0.9 to
+    0.9)/0.9; seq 8k, largest batch that fits (4) 0.9 (0.9 to 0.9)/0.8; seq 16k, batch 1 1.0 (1.0 to 1.0)/1.0; seq 16k, largest
+    batch that fits (2) 0.9 (0.9 to 0.9)/0.9; seq 32k, batch 1 1.0 (1.0 to 1.0)/0.9; seq 32k, largest batch that fits (1)
+    1.0 (1.0 to 1.0)/0.9. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k,
+    batch 1 728/728, as the first base repeat; seq 1k, largest batch that fits (32) 728/728, as the first base repeat; seq
+    2k, batch 1 728/728, as the first base repeat; seq 2k, largest batch that fits (16) 728/728, as the first base repeat;
+    seq 4k, batch 1 728/728, as the first base repeat; seq 4k, largest batch that fits (8) 728/728, as the first base repeat;
+    seq 8k, batch 1 728/728, as the first base repeat; seq 8k, largest batch that fits (4) 728/728, as the first base repeat;
+    seq 16k, batch 1 728/728, as the first base repeat; seq 16k, largest batch that fits (2) 728/728, as the first base repeat;
+    seq 32k, batch 1 728/728, as the first base repeat; seq 32k, largest batch that fits (1) 728/728, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1845.9
+    value: 10199.2
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 4078.1
+    value: 14698.9
+  - label: seq 2k, batch 1
+    baseline: 3771.9
+    value: 13047.3
+  - label: seq 2k, largest batch that fits (16)
+    baseline: 4096.4
+    value: 14382.9
+  - label: seq 4k, batch 1
+    baseline: 3971.4
+    value: 13953.5
+  - label: seq 4k, largest batch that fits (8)
+    baseline: 4081.9
+    value: 14012.9
+  - label: seq 8k, batch 1
+    baseline: 4149.5
+    value: 13858.8
+  - label: seq 8k, largest batch that fits (4)
+    baseline: 4220.1
+    value: 13328.1
+  - label: seq 16k, batch 1
+    baseline: 4172.8
+    value: 13598.4
+  - label: seq 16k, largest batch that fits (2)
+    baseline: 4188.9
+    value: 13213.1
+  - label: seq 32k, batch 1
+    baseline: 4032.4
+    value: 11360.1
+  - label: seq 32k, largest batch that fits (1)
+    baseline: 4032.4
+    value: 11360.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +162,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "Reference row muse-glimmer-30b-sft-lora-1gpu trains on the chat-templated UltraChat 200k dataset of its shipped SFT recipe, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,8 +193,15 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: >-
+    Modal: the opt-meta harness recorded 298 Modal job attempts in the Halo 1.3.0 Blackwell image (168 single-B200 GPU
+    jobs and 130 CPU-only jobs; 212 completed, 57 failed, 18 cancelled, 9 lost, 2 timed out). Recorded execution time
+    totaled 29.27 B200 GPU-hours (105,372.4 s) and 35.60 CPU-container-hours (128,162.14 s), excluding 7 lost attempts
+    without duration records, with $250.84 in harness-accounted spending—including $26.32 (3.81 hours) for the official
+    12-point R613 final benchmark and $0.76 for the R614 4096x1 reproduction check. Lovable: built and hosted the
+    public technical writeup and interactive R613 correctness and performance inspector backed directly by the measured
+    benchmark JSON and per-step loss recordings.
+  url: "https://shanemeta.lovable.app/"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -138,7 +218,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -149,16 +229,53 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+builds_on:
+  - "Halo 1.3.0 (whitecircle/halo @ 12fac07e14228bdd873c2dd06283f4f0325bb36f)"
+  - "Liger Kernel (liger_kernel.ops.fused_linear_cross_entropy, pre-installed in Halo 1.3.0, called by halo/kernels/chunked_head_loss.py)"
+  - "PyTorch block-scaled matrix multiply (torch._scaled_mm) and cuDNN SDPA (torch.nn.attention.SDPBackend.CUDNN_ATTENTION)"
+  - "OpenAI Triton (custom fused RMSNorm, QK-Norm+RoPE, SwiGLU, MXFP8/MXFP4 quantizers, and LoRA dropout/mask kernels)"
+  - "quack-kernels 0.6.4 (quack.blockscaled.operand.BlockScaledOperand and quack.gemm_interface.gemm, pre-installed in the Halo 1.3.0 Blackwell image, used for MXFP4 frozen MLP dgrad)"
+  - "FlashAttention-4 (FA_CLC cluster launch control enabled on Blackwell)"
+  - "HuggingFace PEFT, Transformers 5.24.1, and Datasets (HuggingFaceH4/ultrachat_200k @ 8049631c405ae6576f93f445c6b8166f76f5505a)"
+writeup: "https://shanemeta.lovable.app/"
+artifacts:
+  - "competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/result.json"
+  - "competition/artifacts/muse-glimmer-30b-sft-lora-1gpu/report.txt"
+agents:
+  - {name: "Antigravity", model: "Google Gemini 4"}
+  - {name: "Claude Code", model: "Anthropic Claude Opus / Sonnet / Haiku"}
+  - {name: "Codex CLI", model: "OpenAI GPT-6.3 Astra"}
+  - {name: "Devin", model: "Cognition Devin"}
+notes: >-
+  Only 69 lines were added across 5 existing Halo files (halo/env.py +45, halo/model_loading/model_preparation.py +10,
+  halo/model_loading/finalization.py +8, halo/models/attention/backend_setup.py +5, halo/kernels/jit_cache.py +1) with
+  0 deletions and zero edits to trainers, distributed code, MoE layers, or frozen benchmark files. All 11 unique
+  reference points (12 row entries) passed all 7 checks in R613 (UltraChat revision
+  8049631c405ae6576f93f445c6b8166f76f5505a) with 5.61%-44.36% mean-loss tolerance consumption (median 16.26%),
+  maximum 7.84% step-2 half-band consumption, and maximum 19.77% worst individual step 3-25 half-band consumption
+  across all 792 post-step-1 checks.
+limitations: >-
+  Numerical differences from the BF16 baseline (all 7 reference checks pass over 25 steps, but the training trajectory
+  is not bitwise-identical and long-horizon convergence equivalence has not been tested): (1) frozen weights and
+  activations entering eligible frozen linear products (q_proj, attention gate_proj, o_proj, and MLP gate/up/down) are
+  quantized to MXFP8 E4M3 with round-up E8M0 32-element block scales; (2) backward frozen input gradients (dgrad) use
+  MXFP4 E2M1 with round-up E8M0 scales via quack on MLP projections and MXFP8 on eligible attention projections,
+  introducing measurable per-layer gradient differences versus BF16 (e.g., at 4096x8 the printed step-1 median grad
+  norm shifts from 0.949 to 1.414 while all loss checks remain well within tolerance); (3) saved SwiGLU gate/up inputs
+  are quantized to FP8 E4M3 on planner-selected layers, changing MLP backward numerically; (4) RowChunkedLoss
+  accumulates per-chunk gradients in FP32 across row chunks, eligible batch-1 causal attention calls <=2048 tokens
+  dispatch to cuDNN SDPA instead of FA4, fused chunked head CE folds the bias-free output scale onto hidden states
+  before projection, and fused Triton norms, RoPE, gating, and in-place scaled addmm_ adapter paths alter floating-point
+  rounding and reduction order; (5) backbone CUDA Graph capture runs warmup passes without an explicit RNG save/restore
+  wrapper around capture, and row chunking changes inter-row dropout ordering relative to unchunked BF16. Scope and
+  memory trade-offs: single-row shapes use more peak VRAM than base (e.g., 8k x 1 uses 159.9 vs 84.7 GiB) to trade
+  free HBM for lower recomputation, while max-batch 1k-8k shapes use less VRAM (118.6-159.9 vs 165.9 GiB). The primary
+  LoRA stack targets single-GPU Blackwell (SM >= 10.0) Muse Glimmer LoRA (rank 64, text-only, non-distributed,
+  non-FSDP); distributed/FSDP2 runs fall back to upstream MuseGlimmerTextModel.forward and receive only module-level
+  norm/RoPE/activation patches. Training and evaluation use resident MXFP8 weights (zero disk I/O); an exact BF16
+  safetensors/CPU backing is retained for adapter merging and explicit weight restoration, adapter-only saving skips
+  frozen-base reads, and full PEFT state_dict export raises until original weights are restored. Hopper, B300, and
+  non-Muse model speedups were not measured for this result.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
