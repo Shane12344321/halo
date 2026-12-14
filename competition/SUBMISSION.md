@@ -1,45 +1,39 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: opt-mistral
-- Model: mistralai/Mistral-Small-4-119B-2603
-- Category (optimization tracks): data-processing
-- Reference row (optimization tracks): mistral-small-4-data-processing-cpu16
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: @Shane12344321
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-mistral | Model: mistralai/Mistral-Small-4-119B-2603 | Category: data-processing
+- Reference row: mistral-small-4-data-processing-cpu16 | Best-use tracks: modal
+- Team lead: @Shane12344321 | Public fork branch: opt-mistral
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Stock Halo's offline raw-text preparation spends most of its time in Python `json.load` of large tokenizer files, multi-pass `datasets.map` serialization, Python-loop BFD sequence packing, and copying Arrow caches to disk. Inside `halo/data/` (`+1,619/-69` lines across 8 model-agnostic files; zero model-specific, trainer, or benchmark edits), we added five bit-exact optimizations: direct local Rust fast-tokenizer loading, a 4-stage streaming local Parquet pipeline overlapping I/O with tokenizer load and packing, zero-copy Arrow-to-Awkward bulk Rust tokenization via `gigatoken` guarded by HF equivalence probes, C-speed bitmask BFD/wrapped packing on Arrow list tables, and zero-copy Arrow hardlinking on finalization. Superseded prototypes were pruned before final measurement.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Measured on `mistral-small-4-data-processing-cpu16` (`HuggingFaceFW/fineweb-edu` `sample-10BT`, 100,000 rows, `mistralai/Mistral-Small-4-119B-2603` tokenizer, CPU-only, 16 workers on pinned CPUs 0–15 inside a 1× B200 container, `seed: null`, 1 warm-up + 3 interleaved cold repeats/side vs `12fac07e1422`):
+
+| Point | Base (rows/s) | Head (rows/s) | Bake Gain | Whole-launch (base / head) | Checks |
+| --- | ---: | ---: | ---: | --- | --- |
+| whole sample | 5,590.7 | 67,704.8 | **12.110×** (+1111.04%) | 31.3 s / 15.1 s (−16.2 s) | inputs, batch_digests, cold_launches, whole_launch ok |
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Config `scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml`; 1× B200 machine convention (CPU-only, 16 pinned CPUs) in Halo 1.3.0; ~2 min cold start (`82 s` head / `104 s` base in R615, matching `batch_digests_sha256` `d3ff5e013d17733f17fa7857e9d5b786303d4af0665f0ace9ef23801cd9d92ae`).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+[Halo 1.3.0](https://github.com/whitecircle/halo) (`12fac07e1422`), [gigatoken 0.9.0](https://pypi.org/project/gigatoken/), [Awkward Array 2.12.0](https://awkward-array.org/), [PyArrow 24.0.0](https://arrow.apache.org/docs/python/), [HF Tokenizers / Transformers / Datasets / TRL](https://huggingface.co/docs), [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`87f09149ef47`), [Mistral-Small-4-119B-2603](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603) (`a11f36bebf70`).
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Accelerates offline CPU raw-text preparation only—not GPU training step time (whole-launch wall time drops `31.3 s → 15.1 s` as Python startup dominates at `1.48 s` bake time). The 4-stage streaming path requires local Parquet, `mode=text`, `append_eos=true`, `tokenizer_backend=hf`, single-rank execution, stock `PreTrainedTokenizerFast`, and passing `gigatoken` equivalence probes; other workloads fall back cleanly. Official throughput is measured on `mistral-small-4-data-processing-cpu16` only.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @Shane12344321, 2026-12-05
